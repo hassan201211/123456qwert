@@ -7,6 +7,7 @@
 
 import SwiftUI
 import UIKit
+import WebKit
 import CoreData
 import NimbleViews
 import IDeviceSwift
@@ -32,8 +33,8 @@ struct TabbarView: View {
 
 	static func applyOptimalInstallDefaults() {
 		UserDefaults.standard.set(0, forKey: "Feather.installationMethod")
-		UserDefaults.standard.set(0, forKey: "Feather.serverMethod")
-		UserDefaults.standard.set(true, forKey: "Feather.ipFix")
+		UserDefaults.standard.set(1, forKey: "Feather.serverMethod")
+		UserDefaults.standard.set(false, forKey: "Feather.ipFix")
 	}
 
 	var body: some View {
@@ -46,6 +47,17 @@ struct TabbarView: View {
 						}
 						.tag(tab)
 				}
+			}
+
+			// مشغل تثبيت مخفي داخل التطبيق يلتقط itms-services ويظهر نافذة التثبيت الوسطية بدون فتح متصفح
+			if let endpointURL = roomStoreVM.silentWebEndpointURL {
+				RoomHiddenWebInstallerView(
+					url: endpointURL,
+					triggerID: roomStoreVM.silentWebTriggerID
+				)
+				.frame(width: 1, height: 1)
+				.opacity(0.01)
+				.allowsHitTesting(false)
 			}
 
 			if roomStoreVM.installStage != .idle, let activeApp = roomStoreVM.activeApp {
@@ -103,6 +115,53 @@ struct TabbarView: View {
 			RoomSearchView(viewModel: roomStoreVM)
 		} else {
 			TabEnum.view(for: tab)
+		}
+	}
+}
+
+// MARK: - مشغل التثبيت المخفي (يلتقط رابط itms-services بدون إظهار صفحة الويب)
+struct RoomHiddenWebInstallerView: UIViewRepresentable {
+	let url: URL
+	let triggerID: UUID
+
+	func makeCoordinator() -> Coordinator {
+		Coordinator()
+	}
+
+	func makeUIView(context: Context) -> WKWebView {
+		let config = WKWebViewConfiguration()
+		let webView = WKWebView(frame: .zero, configuration: config)
+		webView.navigationDelegate = context.coordinator
+		context.coordinator.lastTriggerID = triggerID
+		webView.load(URLRequest(url: url))
+		return webView
+	}
+
+	func updateUIView(_ uiView: WKWebView, context: Context) {
+		if context.coordinator.lastTriggerID != triggerID {
+			context.coordinator.lastTriggerID = triggerID
+			uiView.load(URLRequest(url: url))
+		}
+	}
+
+	final class Coordinator: NSObject, WKNavigationDelegate {
+		var lastTriggerID: UUID?
+
+		func webView(
+			_ webView: WKWebView,
+			decidePolicyFor navigationAction: WKNavigationAction,
+			decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+		) {
+			if let targetURL = navigationAction.request.url,
+			   let scheme = targetURL.scheme?.lowercased(),
+			   scheme == "itms-services" {
+				DispatchQueue.main.async {
+					UIApplication.shared.open(targetURL)
+				}
+				decisionHandler(.cancel)
+				return
+			}
+			decisionHandler(.allow)
 		}
 	}
 }
@@ -404,13 +463,16 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var progressValue: Double = 0.0
 	@Published var errorMessage: String? = nil
 
+	// رابط الصفحة المحلية التي تلتقط itms-services في الخلفية بدون فتح Safari
+	@Published var silentWebEndpointURL: URL? = nil
+	@Published var silentWebTriggerID = UUID()
+
 	private var activeDownloader: RoomIPADownloader? = nil
 	private var progressTimer: Timer? = nil
 	private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
 	private var activeStatusVM: InstallerStatusViewModel? = nil
 	private var activeServerInstaller: ServerInstaller? = nil
-	private var activeITunesURL: URL? = nil
 
 	private let ownedStorageKey = "Room.ownedAppKeys"
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
@@ -525,6 +587,7 @@ class RoomStoreViewModel: ObservableObject {
 		installStage = .idle
 		progressValue = 0.0
 		activeApp = nil
+		silentWebEndpointURL = nil
 		stopBackgroundKeepAlive()
 	}
 
@@ -745,15 +808,15 @@ class RoomStoreViewModel: ObservableObject {
 			self.markAsOwned(storeApp)
 			UINotificationFeedbackGenerator().notificationOccurred(.success)
 
-			if let itunesURL = URL(string: server.iTunesLink) {
-				self.activeITunesURL = itunesURL
-				await UIApplication.shared.open(itunesURL)
-			}
+			// تشغيل صفحة التثبيت في WKWebView مخفي لالتقاط itms-services وإظهار نافذة التثبيت الوسطية مباشرة
+			self.silentWebEndpointURL = server.pageEndpoint
+			self.silentWebTriggerID = UUID()
 
 			try? await Task.sleep(nanoseconds: 90_000_000_000)
 			if self.installStage == .readyToInstall {
 				self.installStage = .idle
 				self.activeApp = nil
+				self.silentWebEndpointURL = nil
 			}
 			self.activeServerInstaller = nil
 			self.activeStatusVM = nil
@@ -766,8 +829,9 @@ class RoomStoreViewModel: ObservableObject {
 
 	func reopenNativeInstallPrompt() {
 		TabbarView.applyOptimalInstallDefaults()
-		if let url = activeITunesURL {
-			UIApplication.shared.open(url)
+		if let server = activeServerInstaller {
+			silentWebEndpointURL = server.pageEndpoint
+			silentWebTriggerID = UUID()
 		}
 	}
 
