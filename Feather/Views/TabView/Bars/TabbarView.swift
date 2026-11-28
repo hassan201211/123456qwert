@@ -19,13 +19,29 @@ struct TabbarView: View {
 	} ?? TabEnum.defaultTabs.first ?? .sources
 
 	@StateObject private var roomStoreVM = RoomStoreViewModel()
-	@State private var presentedBannerApp: RoomStoreApp? = nil
+	@State private var showInstallQueueSheet = false
+
+	@Environment(\.managedObjectContext) private var viewContext
 
 	@FetchRequest(
 		entity: Signed.entity(),
 		sortDescriptors: [NSSortDescriptor(keyPath: \Signed.date, ascending: false)],
 		animation: .snappy
 	) private var signedApps: FetchedResults<Signed>
+
+	@FetchRequest(
+		entity: CertificatePair.entity(),
+		sortDescriptors: [NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false)],
+		animation: .snappy
+	) private var certificates: FetchedResults<CertificatePair>
+
+	private var activeCertificate: CertificatePair? {
+		let storedCert = UserDefaults.standard.integer(forKey: "feather.selectedCert")
+		if certificates.indices.contains(storedCert) {
+			return certificates[storedCert]
+		}
+		return certificates.first
+	}
 
 	init() {
 		Self.applyOptimalInstallDefaults()
@@ -39,6 +55,7 @@ struct TabbarView: View {
 
 	var body: some View {
 		ZStack(alignment: .bottom) {
+			// شريط التنقل السفلي الأصلي بدون أي تغيير
 			TabView(selection: $selectedTab) {
 				ForEach(TabEnum.defaultTabs, id: \.hashValue) { tab in
 					tabContent(for: tab)
@@ -49,7 +66,7 @@ struct TabbarView: View {
 				}
 			}
 
-			// مشغل تثبيت مخفي داخل التطبيق يلتقط itms-services ويظهر نافذة التثبيت الوسطية بدون فتح متصفح
+			// مشغل التثبيت المخفي لالتقاط رابط itms-services وإظهار نافذة التثبيت الوسطية داخل التطبيق
 			if let endpointURL = roomStoreVM.silentWebEndpointURL {
 				RoomHiddenWebInstallerView(
 					url: endpointURL,
@@ -60,12 +77,13 @@ struct TabbarView: View {
 				.allowsHitTesting(false)
 			}
 
+			// الشريط العائم فوق شريط التنقل السفلي (الضغط عليه يفتح طابور التثبيت)
 			if roomStoreVM.installStage != .idle, let activeApp = roomStoreVM.activeApp {
 				RoomFloatingInstallBar(
 					app: activeApp,
 					viewModel: roomStoreVM,
 					onTap: {
-						presentedBannerApp = activeApp
+						showInstallQueueSheet = true
 					},
 					onActionTap: {
 						roomStoreVM.reopenNativeInstallPrompt()
@@ -79,14 +97,20 @@ struct TabbarView: View {
 		.animation(.spring(response: 0.35, dampingFraction: 0.85), value: roomStoreVM.installStage)
 		.task {
 			Self.applyOptimalInstallDefaults()
+			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
 			await roomStoreVM.fetchApps()
 		}
 		.onChange(of: signedApps.count) { _ in
 			roomStoreVM.syncOwnedFromSigned(signedApps)
 		}
-		.sheet(item: $presentedBannerApp) { app in
-			RoomAppDetailView(app: app, viewModel: roomStoreVM)
+		.onChange(of: certificates.count) { _ in
+			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
+		}
+		.sheet(isPresented: $showInstallQueueSheet) {
+			RoomInstallQueueSheet(viewModel: roomStoreVM)
+				.presentationDetents([.height(290), .medium])
+				.presentationDragIndicator(.visible)
 		}
 		.alert("تنبيه التثبيت", isPresented: Binding(
 			get: { roomStoreVM.errorMessage != nil },
@@ -450,7 +474,8 @@ class RoomStoreViewModel: ObservableObject {
 		case idle
 		case downloading
 		case signing
-		case readyToInstall
+		case installing
+		case installed
 	}
 
 	@Published var allApps: [RoomStoreApp] = []
@@ -458,7 +483,9 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var ownedKeys: Set<String> = []
 	@Published var isLoading = false
 
+	// طابور التثبيت المتتابع (واحداً تلو الآخر)
 	@Published var activeApp: RoomStoreApp? = nil
+	@Published var queuedApps: [RoomStoreApp] = []
 	@Published var installStage: InstallStage = .idle
 	@Published var progressValue: Double = 0.0
 	@Published var errorMessage: String? = nil
@@ -467,8 +494,12 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var silentWebEndpointURL: URL? = nil
 	@Published var silentWebTriggerID = UUID()
 
+	private var storedCertificate: CertificatePair? = nil
+	private var storedContext: NSManagedObjectContext? = nil
+
 	private var activeDownloader: RoomIPADownloader? = nil
 	private var progressTimer: Timer? = nil
+	private var installMonitorTask: Task<Void, Never>? = nil
 	private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
 	private var activeStatusVM: InstallerStatusViewModel? = nil
@@ -481,6 +512,11 @@ class RoomStoreViewModel: ObservableObject {
 		if let saved = UserDefaults.standard.array(forKey: ownedStorageKey) as? [String] {
 			self.ownedKeys = Set(saved)
 		}
+	}
+
+	func configureEnvironment(certificate: CertificatePair?, context: NSManagedObjectContext) {
+		self.storedCertificate = certificate
+		self.storedContext = context
 	}
 
 	var todayFeatured: [RoomStoreApp] {
@@ -503,7 +539,12 @@ class RoomStoreViewModel: ObservableObject {
 	}
 
 	func isAppInProgress(_ app: RoomStoreApp) -> Bool {
-		activeApp?.id == app.id && (installStage == .downloading || installStage == .signing)
+		(activeApp?.id == app.id && installStage != .idle && installStage != .installed)
+			|| queuedApps.contains(where: { $0.id == app.id })
+	}
+
+	func isAppQueued(_ app: RoomStoreApp) -> Bool {
+		queuedApps.contains(where: { $0.id == app.id })
 	}
 
 	func isAppOwned(_ app: RoomStoreApp) -> Bool {
@@ -579,16 +620,51 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
+	func removeFromQueue(_ app: RoomStoreApp) {
+		queuedApps.removeAll { $0.id == app.id }
+	}
+
 	func cancelSilentInstall() {
 		activeDownloader?.cancel()
 		activeDownloader = nil
 		progressTimer?.invalidate()
 		progressTimer = nil
-		installStage = .idle
+		installMonitorTask?.cancel()
+		installMonitorTask = nil
 		progressValue = 0.0
-		activeApp = nil
 		silentWebEndpointURL = nil
+
+		if !queuedApps.isEmpty {
+			let nextApp = queuedApps.removeFirst()
+			if let ctx = storedContext {
+				beginExecution(for: nextApp, certificate: storedCertificate, context: ctx)
+				return
+			}
+		}
+
+		installStage = .idle
+		activeApp = nil
 		stopBackgroundKeepAlive()
+	}
+
+	private func advanceQueueOrFinish() {
+		progressTimer?.invalidate()
+		progressTimer = nil
+		installMonitorTask?.cancel()
+		installMonitorTask = nil
+		progressValue = 0.0
+
+		if !queuedApps.isEmpty, let ctx = storedContext {
+			let nextApp = queuedApps.removeFirst()
+			beginExecution(for: nextApp, certificate: storedCertificate, context: ctx)
+		} else {
+			installStage = .idle
+			activeApp = nil
+			silentWebEndpointURL = nil
+			activeServerInstaller = nil
+			activeStatusVM = nil
+			stopBackgroundKeepAlive()
+		}
 	}
 
 	private func startBackgroundKeepAlive() {
@@ -625,35 +701,68 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	func startSilentSignAndInstall(
+	/// إضافة تطبيق للطابور أو بدء تثبيته فوراً (من الخارج أو من الداخل) مع إعادة العداد من 0%
+	func enqueueOrStartInstall(
 		app: RoomStoreApp,
-		certificate: CertificatePair?,
-		context: NSManagedObjectContext
+		certificate: CertificatePair? = nil,
+		context: NSManagedObjectContext? = nil
 	) {
 		TabbarView.applyOptimalInstallDefaults()
+		let cert = certificate ?? storedCertificate
+		guard let ctx = context ?? storedContext else { return }
+		self.storedCertificate = cert
+		self.storedContext = ctx
 
 		let options = OptionsManager.shared.options
-		guard certificate != nil || options.signingOption != .default else {
+		guard cert != nil || options.signingOption != .default else {
 			errorMessage = "يرجى إضافة شهادة توقيع واحدة فقط في الإعدادات ← الشهادات أولاً."
 			return
 		}
 
-		guard let url = URL(string: app.downloadURL), !app.downloadURL.isEmpty else {
+		guard !app.downloadURL.isEmpty, URL(string: app.downloadURL) != nil else {
 			errorMessage = "رابط تحميل هذا التطبيق غير متوفر حالياً."
 			return
 		}
 
 		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-		startBackgroundKeepAlive()
 
+		// إذا كان هناك تطبيق نشط حالياً
+		if installStage != .idle && installStage != .installed {
+			if activeApp?.id == app.id {
+				if installStage == .installing {
+					reopenNativeInstallPrompt()
+				}
+				return
+			}
+			if !queuedApps.contains(where: { $0.id == app.id }) {
+				queuedApps.append(app)
+			}
+			return
+		}
+
+		// إذا كان التطبيق السابق في حالة "تم التثبيت" ننظفها ونبدأ الجديد من 0% فوراً
+		installMonitorTask?.cancel()
+		installMonitorTask = nil
+		beginExecution(for: app, certificate: cert, context: ctx)
+	}
+
+	private func beginExecution(
+		for app: RoomStoreApp,
+		certificate: CertificatePair?,
+		context: NSManagedObjectContext
+	) {
+		guard let url = URL(string: app.downloadURL) else { return }
+
+		startBackgroundKeepAlive()
 		activeApp = app
+		progressValue = 0.0
 		installStage = .downloading
-		progressValue = 0.02
 
 		let downloader = RoomIPADownloader(
 			onProgress: { [weak self] dlRatio in
 				guard let self, self.installStage == .downloading else { return }
-				self.progressValue = 0.02 + (dlRatio * 0.53)
+				// من 0% إلى 55%
+				self.progressValue = dlRatio * 0.55
 			},
 			onCompletion: { [weak self] result in
 				guard let self else { return }
@@ -804,23 +913,49 @@ class RoomStoreViewModel: ObservableObject {
 			self.progressTimer?.invalidate()
 			self.progressTimer = nil
 			self.progressValue = 1.0
-			self.installStage = .readyToInstall
+			self.installStage = .installing
 			self.markAsOwned(storeApp)
 			UINotificationFeedbackGenerator().notificationOccurred(.success)
 
-			// تشغيل صفحة التثبيت في WKWebView مخفي لالتقاط itms-services وإظهار نافذة التثبيت الوسطية مباشرة
+			// إطلاق نافذة التثبيت الوسطية داخل التطبيق تلقائياً
 			self.silentWebEndpointURL = server.pageEndpoint
 			self.silentWebTriggerID = UUID()
 
-			try? await Task.sleep(nanoseconds: 90_000_000_000)
-			if self.installStage == .readyToInstall {
-				self.installStage = .idle
-				self.activeApp = nil
-				self.silentWebEndpointURL = nil
+			let targetBundleID = signedApp.identifier ?? storeApp.safeBundleId
+
+			// مراقبة تقدم التثبيت على الشاشة الرئيسية وتحويل الحالة إلى "تم التثبيت ✓" تلقائياً
+			self.installMonitorTask?.cancel()
+			self.installMonitorTask = Task { [weak self] in
+				var hasStartedSystemInstall = false
+				var elapsedTicks = 0
+
+				while !Task.isCancelled {
+					guard let self, self.installStage == .installing else { break }
+					let rawProgress = await UIApplication.installProgress(for: targetBundleID) ?? 0.0
+					if rawProgress > 0 {
+						hasStartedSystemInstall = true
+					}
+
+					// اكتمل التثبيت على الشاشة الرئيسية
+					if hasStartedSystemInstall && rawProgress == 0 {
+						self.installStage = .installed
+						try? await Task.sleep(nanoseconds: 2_200_000_000)
+						self.advanceQueueOrFinish()
+						return
+					}
+
+					// بعد 14 ثانية من تأكيد التثبيت، حدّث الحالة إلى "تم التثبيت ✓" وانتقل للتالي في الطابور
+					elapsedTicks += 1
+					if !hasStartedSystemInstall && elapsedTicks >= 28 {
+						self.installStage = .installed
+						try? await Task.sleep(nanoseconds: 2_200_000_000)
+						self.advanceQueueOrFinish()
+						return
+					}
+
+					try? await Task.sleep(nanoseconds: 500_000_000)
+				}
 			}
-			self.activeServerInstaller = nil
-			self.activeStatusVM = nil
-			self.stopBackgroundKeepAlive()
 		} catch {
 			self.errorMessage = "تعذر بدء التثبيت المباشر: \(error.localizedDescription)"
 			self.cancelSilentInstall()
@@ -892,12 +1027,12 @@ struct RoomTodayView: View {
 				ScrollView(.horizontal, showsIndicators: false) {
 					HStack(spacing: 16) {
 						ForEach(viewModel.todayFeatured) { app in
-							Button {
-								selectedApp = app
-							} label: {
-								TodayVisualCard(app: app, viewModel: viewModel)
-							}
-							.buttonStyle(.plain)
+							TodayVisualCard(
+								app: app,
+								viewModel: viewModel,
+								onOpenDetail: { selectedApp = app },
+								onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+							)
 						}
 					}
 					.padding(.horizontal)
@@ -917,13 +1052,13 @@ struct RoomTodayView: View {
 
 						VStack(spacing: 12) {
 							ForEach(viewModel.gamesList.prefix(4)) { game in
-								Button {
-									selectedApp = game
-								} label: {
-									RoomStoreAppRow(app: game, viewModel: viewModel)
-										.padding(.horizontal)
-								}
-								.buttonStyle(.plain)
+								RoomStoreAppRow(
+									app: game,
+									viewModel: viewModel,
+									onOpenDetail: { selectedApp = game },
+									onInstallTap: { viewModel.enqueueOrStartInstall(app: game) }
+								)
+								.padding(.horizontal)
 							}
 						}
 					}
@@ -943,13 +1078,13 @@ struct RoomTodayView: View {
 
 						VStack(spacing: 12) {
 							ForEach(viewModel.appsList.prefix(6)) { app in
-								Button {
-									selectedApp = app
-								} label: {
-									RoomStoreAppRow(app: app, viewModel: viewModel)
-										.padding(.horizontal)
-								}
-								.buttonStyle(.plain)
+								RoomStoreAppRow(
+									app: app,
+									viewModel: viewModel,
+									onOpenDetail: { selectedApp = app },
+									onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+								)
+								.padding(.horizontal)
 							}
 						}
 					}
@@ -972,6 +1107,8 @@ struct RoomTodayView: View {
 struct TodayVisualCard: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
+	var onOpenDetail: () -> Void
+	var onInstallTap: () -> Void
 
 	var body: some View {
 		ZStack {
@@ -1029,13 +1166,22 @@ struct TodayVisualCard: View {
 
 					Spacer()
 
-					RoomAppActionBadge(app: app, viewModel: viewModel, lightStyle: true)
+					RoomAppActionBadge(
+						app: app,
+						viewModel: viewModel,
+						lightStyle: true,
+						onTap: onInstallTap
+					)
 				}
 			}
 			.padding(20)
 		}
 		.frame(width: 330, height: 320)
 		.clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+		.contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+		.onTapGesture {
+			onOpenDetail()
+		}
 	}
 }
 
@@ -1134,13 +1280,13 @@ struct RoomAppsView: View {
 							.padding(.horizontal)
 
 						ForEach(filteredApps) { app in
-							Button {
-								selectedApp = app
-							} label: {
-								RoomStoreAppRow(app: app, viewModel: viewModel)
-									.padding(.horizontal)
-							}
-							.buttonStyle(.plain)
+							RoomStoreAppRow(
+								app: app,
+								viewModel: viewModel,
+								onOpenDetail: { selectedApp = app },
+								onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+							)
+							.padding(.horizontal)
 						}
 					}
 				} else {
@@ -1230,13 +1376,13 @@ struct RoomGamesView: View {
 							.padding(.horizontal)
 
 						ForEach(viewModel.gamesList) { game in
-							Button {
-								selectedApp = game
-							} label: {
-								RoomStoreAppRow(app: game, viewModel: viewModel)
-									.padding(.horizontal)
-							}
-							.buttonStyle(.plain)
+							RoomStoreAppRow(
+								app: game,
+								viewModel: viewModel,
+								onOpenDetail: { selectedApp = game },
+								onInstallTap: { viewModel.enqueueOrStartInstall(app: game) }
+							)
+							.padding(.horizontal)
 						}
 					}
 				}
@@ -1415,9 +1561,7 @@ struct RoomSearchView: View {
 					VStack(spacing: 10) {
 						ForEach(Array(filteredApps.prefix(5).enumerated()), id: \.element.id) { index, app in
 							let isFirstFeatured = (index == 0 && searchText.isEmpty && selectedCategory == nil)
-							Button {
-								selectedApp = app
-							} label: {
+							HStack(spacing: 12) {
 								HStack(spacing: 12) {
 									RoomAppIconView(urlString: app.iconURL, size: 58, radius: 14)
 
@@ -1442,18 +1586,25 @@ struct RoomSearchView: View {
 												.padding(.top, 2)
 										}
 									}
-
-									Spacer()
-
-									RoomAppActionBadge(app: app, viewModel: viewModel)
 								}
-								.padding(isFirstFeatured ? 12 : 4)
-								.background(
-									RoundedRectangle(cornerRadius: 16, style: .continuous)
-										.fill(isFirstFeatured ? Color(white: 0.13) : Color.clear)
+								.contentShape(Rectangle())
+								.onTapGesture {
+									selectedApp = app
+								}
+
+								Spacer()
+
+								RoomAppActionBadge(
+									app: app,
+									viewModel: viewModel,
+									onTap: { viewModel.enqueueOrStartInstall(app: app) }
 								)
 							}
-							.buttonStyle(.plain)
+							.padding(isFirstFeatured ? 12 : 4)
+							.background(
+								RoundedRectangle(cornerRadius: 16, style: .continuous)
+									.fill(isFirstFeatured ? Color(white: 0.13) : Color.clear)
+							)
 						}
 					}
 					.padding(.horizontal)
@@ -1533,6 +1684,7 @@ struct RoomAppDetailView: View {
 	@State private var selectedTab = 0
 	@State private var copiedBundle = false
 	@State private var showReportAlert = false
+	@State private var showQueueSheet = false
 	@State private var selectedSimilarApp: RoomStoreApp? = nil
 
 	@FetchRequest(
@@ -1555,6 +1707,10 @@ struct RoomAppDetailView: View {
 
 	private var isThisAppActive: Bool {
 		viewModel.activeApp?.id == app.id && viewModel.installStage != .idle
+	}
+
+	private var isThisAppQueued: Bool {
+		viewModel.isAppQueued(app)
 	}
 
 	private var percentInt: Int {
@@ -1780,7 +1936,7 @@ struct RoomAppDetailView: View {
 					}
 					.padding(.horizontal)
 				}
-				.padding(.bottom, isThisAppActive ? 165 : 105)
+				.padding(.bottom, viewModel.installStage != .idle ? 165 : 105)
 			}
 			.ignoresSafeArea(edges: .top)
 
@@ -1816,11 +1972,13 @@ struct RoomAppDetailView: View {
 			}
 
 			VStack(spacing: 10) {
-				if isThisAppActive {
+				if viewModel.installStage != .idle, let activeItem = viewModel.activeApp {
 					RoomFloatingInstallBar(
-						app: app,
+						app: activeItem,
 						viewModel: viewModel,
-						onTap: {},
+						onTap: {
+							showQueueSheet = true
+						},
 						onActionTap: {
 							viewModel.reopenNativeInstallPrompt()
 						}
@@ -1831,10 +1989,10 @@ struct RoomAppDetailView: View {
 
 				HStack(spacing: 10) {
 					Button {
-						if isThisAppActive && viewModel.installStage == .readyToInstall {
+						if isThisAppActive && viewModel.installStage == .installing {
 							viewModel.reopenNativeInstallPrompt()
-						} else if !isThisAppActive {
-							viewModel.startSilentSignAndInstall(
+						} else {
+							viewModel.enqueueOrStartInstall(
 								app: app,
 								certificate: activeCertificate,
 								context: viewContext
@@ -1857,10 +2015,20 @@ struct RoomAppDetailView: View {
 								} else if isThisAppActive && viewModel.installStage == .signing {
 									Text("جارِ التوقيع \(percentInt)%")
 										.font(.headline)
-								} else if isThisAppActive && viewModel.installStage == .readyToInstall {
+								} else if isThisAppActive && viewModel.installStage == .installing {
+									ProgressView()
+										.tint(.white)
+									Text("جارِ تثبيت التطبيق...")
+										.font(.headline)
+								} else if isThisAppActive && viewModel.installStage == .installed {
 									Image(systemName: "checkmark.circle.fill")
 										.font(.headline)
-									Text("وافق على التثبيت")
+									Text("تم التثبيت ✓")
+										.font(.headline)
+								} else if isThisAppQueued {
+									Image(systemName: "clock.fill")
+										.font(.headline)
+									Text("في طابور التثبيت")
 										.font(.headline)
 								} else {
 									Image(systemName: "arrow.down.to.line")
@@ -1877,11 +2045,17 @@ struct RoomAppDetailView: View {
 						.background(
 							app.downloadURL.isEmpty
 								? Color.gray
-								: (isThisAppActive && viewModel.installStage != .readyToInstall ? Color(white: 0.16) : Color.blue)
+								: (isThisAppActive && viewModel.installStage == .installed
+									? Color.green
+									: (isThisAppActive && viewModel.installStage != .installing ? Color(white: 0.16) : Color.blue))
 						)
 						.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 					}
-					.disabled(app.downloadURL.isEmpty || (isThisAppActive && viewModel.installStage != .readyToInstall))
+					.disabled(
+						app.downloadURL.isEmpty
+							|| isThisAppQueued
+							|| (isThisAppActive && (viewModel.installStage == .downloading || viewModel.installStage == .signing))
+					)
 
 					Button {
 						UIPasteboard.general.string = app.downloadURL
@@ -1911,6 +2085,11 @@ struct RoomAppDetailView: View {
 			.background(Color.black.opacity(0.94))
 		}
 		.environment(\.layoutDirection, .rightToLeft)
+		.sheet(isPresented: $showQueueSheet) {
+			RoomInstallQueueSheet(viewModel: viewModel)
+				.presentationDetents([.height(290), .medium])
+				.presentationDragIndicator(.visible)
+		}
 		.sheet(item: $selectedSimilarApp) { nextApp in
 			RoomAppDetailView(app: nextApp, viewModel: viewModel)
 		}
@@ -1932,7 +2111,164 @@ struct RoomAppDetailView: View {
 	}
 }
 
-// MARK: - 7. المكونات المساعدة
+// MARK: - 7. طابور التثبيت (Install Queue Sheet) + الشريط العائم
+struct RoomInstallQueueSheet: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@Environment(\.dismiss) private var dismiss
+
+	private var percentInt: Int {
+		Int(min(max(viewModel.progressValue * 100, 0), 100))
+	}
+
+	var body: some View {
+		VStack(alignment: .leading, spacing: 14) {
+			HStack(alignment: .top) {
+				VStack(alignment: .leading, spacing: 4) {
+					Text("طابور التثبيت")
+						.font(.title3.bold())
+						.foregroundStyle(.white)
+					Text("تثبت التطبيقات واحداً تلو الآخر. يمكنك مواصلة التصفح في المتجر.")
+						.font(.caption)
+						.foregroundStyle(.gray)
+				}
+
+				Spacer()
+
+				Button {
+					dismiss()
+				} label: {
+					Circle()
+						.fill(Color.white.opacity(0.12))
+						.frame(width: 30, height: 30)
+						.overlay(
+							Image(systemName: "xmark")
+								.font(.caption.bold())
+								.foregroundStyle(.white.opacity(0.85))
+						)
+				}
+			}
+			.padding(.top, 18)
+
+			if viewModel.activeApp == nil && viewModel.queuedApps.isEmpty {
+				VStack(spacing: 6) {
+					Text("الطابور فارغ")
+						.font(.headline)
+						.foregroundStyle(.white)
+					Text("يظهر هنا أي تطبيق تثبته.")
+						.font(.caption)
+						.foregroundStyle(.gray)
+				}
+				.frame(maxWidth: .infinity)
+				.padding(.vertical, 34)
+				.background(Color(white: 0.12))
+				.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+			} else {
+				ScrollView(showsIndicators: false) {
+					VStack(spacing: 10) {
+						if let current = viewModel.activeApp, viewModel.installStage != .idle {
+							HStack(spacing: 12) {
+								RoomAppIconView(urlString: current.iconURL, size: 46, radius: 12)
+
+								VStack(alignment: .leading, spacing: 5) {
+									Text(current.name)
+										.font(.subheadline.bold())
+										.foregroundStyle(.white)
+										.lineLimit(1)
+
+									if viewModel.installStage == .installed {
+										Text("تم التثبيت ✓")
+											.font(.caption.bold())
+											.foregroundStyle(.green)
+									} else if viewModel.installStage == .installing {
+										Text("جارِ تثبيت التطبيق...")
+											.font(.caption)
+											.foregroundStyle(.blue)
+									} else if viewModel.installStage == .downloading {
+										Text("جارِ التحميل \(percentInt)%")
+											.font(.caption)
+											.foregroundStyle(.gray)
+									} else {
+										Text("جارِ التوقيع \(percentInt)%")
+											.font(.caption)
+											.foregroundStyle(.gray)
+									}
+
+									GeometryReader { geo in
+										ZStack(alignment: .leading) {
+											Capsule()
+												.fill(Color.white.opacity(0.14))
+												.frame(height: 3.5)
+											Capsule()
+												.fill(viewModel.installStage == .installed ? Color.green : Color.blue)
+												.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 3.5)
+										}
+									}
+									.frame(height: 4)
+								}
+
+								Spacer()
+
+								Button {
+									viewModel.cancelSilentInstall()
+								} label: {
+									Text("إزالة")
+										.font(.caption.bold())
+										.padding(.horizontal, 12)
+										.padding(.vertical, 7)
+										.background(Color.white.opacity(0.12))
+										.foregroundStyle(.white)
+										.clipShape(Capsule())
+								}
+							}
+							.padding(12)
+							.background(Color(white: 0.13))
+							.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+						}
+
+						ForEach(viewModel.queuedApps) { queued in
+							HStack(spacing: 12) {
+								RoomAppIconView(urlString: queued.iconURL, size: 44, radius: 11)
+
+								VStack(alignment: .leading, spacing: 3) {
+									Text(queued.name)
+										.font(.subheadline.bold())
+										.foregroundStyle(.white)
+										.lineLimit(1)
+									Text("في الانتظار • \(queued.size)")
+										.font(.caption)
+										.foregroundStyle(.gray)
+								}
+
+								Spacer()
+
+								Button {
+									viewModel.removeFromQueue(queued)
+								} label: {
+									Text("إزالة")
+										.font(.caption.bold())
+										.padding(.horizontal, 12)
+										.padding(.vertical, 7)
+										.background(Color.white.opacity(0.12))
+										.foregroundStyle(.white)
+										.clipShape(Capsule())
+								}
+							}
+							.padding(12)
+							.background(Color(white: 0.11))
+							.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+						}
+					}
+				}
+			}
+
+			Spacer(minLength: 0)
+		}
+		.padding(.horizontal, 18)
+		.background(Color(white: 0.08).ignoresSafeArea())
+		.environment(\.layoutDirection, .rightToLeft)
+	}
+}
+
 struct RoomFloatingInstallBar: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
@@ -1950,19 +2286,35 @@ struct RoomFloatingInstallBar: View {
 					RoomAppIconView(urlString: app.iconURL, size: 42, radius: 11)
 
 					VStack(alignment: .leading, spacing: 5) {
-						Text(app.name)
-							.font(.subheadline.bold())
-							.foregroundStyle(.white)
-							.lineLimit(1)
+						HStack(spacing: 6) {
+							Text(app.name)
+								.font(.subheadline.bold())
+								.foregroundStyle(.white)
+								.lineLimit(1)
 
-						if viewModel.installStage == .readyToInstall {
+							if !viewModel.queuedApps.isEmpty {
+								Text("+\(viewModel.queuedApps.count)")
+									.font(.system(size: 10, weight: .bold))
+									.padding(.horizontal, 6)
+									.padding(.vertical, 2)
+									.background(Color.blue.opacity(0.28))
+									.foregroundStyle(.blue)
+									.clipShape(Capsule())
+							}
+						}
+
+						if viewModel.installStage == .installed {
 							HStack(spacing: 4) {
-								Text("تم التوقيع")
+								Text("تم التثبيت ✓")
 									.foregroundStyle(.green)
-								Image(systemName: "checkmark")
-									.font(.caption2.bold())
+									.fontWeight(.semibold)
+							}
+							.font(.caption)
+						} else if viewModel.installStage == .installing {
+							HStack(spacing: 4) {
+								Text("تم التوقيع ✓")
 									.foregroundStyle(.green)
-								Text("• اضغط للتثبيت")
+								Text("• جارِ تثبيت التطبيق...")
 									.foregroundStyle(.gray)
 							}
 							.font(.caption)
@@ -1983,7 +2335,7 @@ struct RoomFloatingInstallBar: View {
 									.fill(Color.white.opacity(0.14))
 									.frame(height: 3.5)
 								Capsule()
-									.fill(viewModel.installStage == .readyToInstall ? Color.green : Color.blue)
+									.fill(viewModel.installStage == .installed || viewModel.installStage == .installing ? Color.green : Color.blue)
 									.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 3.5)
 									.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
 							}
@@ -1996,7 +2348,7 @@ struct RoomFloatingInstallBar: View {
 
 			Spacer()
 
-			if viewModel.installStage == .readyToInstall {
+			if viewModel.installStage == .installing {
 				Button(action: onActionTap) {
 					Text("تثبيت")
 						.font(.caption.bold())
@@ -2038,64 +2390,92 @@ struct RoomAppActionBadge: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
 	var lightStyle: Bool = false
+	var onTap: () -> Void = {}
 
 	var body: some View {
-		if viewModel.isAppInProgress(app) {
-			ZStack {
-				Circle()
-					.stroke(Color.white.opacity(0.18), lineWidth: 2.5)
-				Circle()
-					.trim(from: 0, to: max(0.08, viewModel.progressValue))
-					.stroke(Color.blue, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-					.rotationEffect(.degrees(-90))
-					.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
-				RoundedRectangle(cornerRadius: 2)
-					.fill(Color.blue)
-					.frame(width: 8, height: 8)
+		Button(action: onTap) {
+			if viewModel.isAppQueued(app) {
+				HStack(spacing: 4) {
+					Image(systemName: "clock")
+						.font(.caption2)
+					Text("في الطابور")
+						.font(.caption.bold())
+				}
+				.padding(.horizontal, 12)
+				.padding(.vertical, 6)
+				.background(Color.white.opacity(0.12))
+				.foregroundStyle(.gray)
+				.clipShape(Capsule())
+			} else if viewModel.isAppInProgress(app) {
+				ZStack {
+					Circle()
+						.stroke(Color.white.opacity(0.18), lineWidth: 2.5)
+					Circle()
+						.trim(from: 0, to: max(0.08, viewModel.progressValue))
+						.stroke(Color.blue, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+						.rotationEffect(.degrees(-90))
+						.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
+					RoundedRectangle(cornerRadius: 2)
+						.fill(Color.blue)
+						.frame(width: 8, height: 8)
+				}
+				.frame(width: 30, height: 30)
+			} else if viewModel.isAppOwned(app) {
+				Text("ممتلك")
+					.font(.subheadline.bold())
+					.padding(.horizontal, 16)
+					.padding(.vertical, 6)
+					.background(lightStyle ? Color.white.opacity(0.18) : Color.white.opacity(0.1))
+					.foregroundStyle(lightStyle ? .white.opacity(0.9) : .gray)
+					.clipShape(Capsule())
+			} else {
+				Text("حصول")
+					.font(.subheadline.bold())
+					.padding(.horizontal, 18)
+					.padding(.vertical, 6)
+					.background(lightStyle ? Color.white.opacity(0.24) : Color.white.opacity(0.15))
+					.foregroundStyle(lightStyle ? .white : .blue)
+					.clipShape(Capsule())
 			}
-			.frame(width: 30, height: 30)
-		} else if viewModel.isAppOwned(app) {
-			Text("ممتلك")
-				.font(.subheadline.bold())
-				.padding(.horizontal, 16)
-				.padding(.vertical, 6)
-				.background(lightStyle ? Color.white.opacity(0.18) : Color.white.opacity(0.1))
-				.foregroundStyle(lightStyle ? .white.opacity(0.9) : .gray)
-				.clipShape(Capsule())
-		} else {
-			Text("حصول")
-				.font(.subheadline.bold())
-				.padding(.horizontal, 18)
-				.padding(.vertical, 6)
-				.background(lightStyle ? Color.white.opacity(0.24) : Color.white.opacity(0.15))
-				.foregroundStyle(lightStyle ? .white : .blue)
-				.clipShape(Capsule())
 		}
+		.buttonStyle(.plain)
 	}
 }
 
 struct RoomStoreAppRow: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
+	var onOpenDetail: () -> Void
+	var onInstallTap: () -> Void
 
 	var body: some View {
 		HStack(spacing: 12) {
-			RoomAppIconView(urlString: app.iconURL, size: 60, radius: 14)
+			HStack(spacing: 12) {
+				RoomAppIconView(urlString: app.iconURL, size: 60, radius: 14)
 
-			VStack(alignment: .leading, spacing: 4) {
-				Text(app.name)
-					.font(.headline)
-					.foregroundStyle(.white)
-					.lineLimit(1)
-				Text(app.subtitle)
-					.font(.caption)
-					.foregroundStyle(.gray)
-					.lineLimit(1)
+				VStack(alignment: .leading, spacing: 4) {
+					Text(app.name)
+						.font(.headline)
+						.foregroundStyle(.white)
+						.lineLimit(1)
+					Text(app.subtitle)
+						.font(.caption)
+						.foregroundStyle(.gray)
+						.lineLimit(1)
+				}
+			}
+			.contentShape(Rectangle())
+			.onTapGesture {
+				onOpenDetail()
 			}
 
 			Spacer()
 
-			RoomAppActionBadge(app: app, viewModel: viewModel)
+			RoomAppActionBadge(
+				app: app,
+				viewModel: viewModel,
+				onTap: onInstallTap
+			)
 		}
 	}
 }
