@@ -1,13 +1,14 @@
 {
-    "name": "Room Store",
-    "identifier": "com.room.store.repo",
-    "sourceURL": "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json",
-    "iconURL": "https://dr-doom.co.uk/icon.png",
-    "website": "https://dr-doom.co.uk",
-    "subtitle": "متجر Room للتطبيقات والألعاب المعدلة",
+    "name": "AppTesters IPA Repo",
+    "identifier": "org.apptesters.repo",
+    "sourceURL": "https://repository.apptesters.org/",
+    "iconURL": "https://apptesters.org/apptesters-512x512.png",
+    "website": "https://apptesters.org",
+    "ipawebsite": "https://apps.apptesters.org",
+    "subtitle": "Biggest Updated Modified IPA Library for Sideloading - AppTesters.org",
     "META": {
-        "repoName": "Room Store",
-        "repoIcon": "https://dr-doom.co.uk/icon.png"
+        "repoName": "AppTesters IPA Repo",
+        "repoIcon": "https://apptesters.org/apptesters-512x512.png"
     },
     "apps": [
         {
