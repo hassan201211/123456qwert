@@ -261,12 +261,13 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 	let bundleId: String?
 	let iconURL: String
 	let bannerURL: String?
+	let screenshotURLs: [String]
 	let downloadURL: String
 
 	enum CodingKeys: String, CodingKey {
 		case name, type, bundleID, bundleIdentifier, version, versionDate, fullDate
 		case size, down, downloadURL, localizedDescription, icon, iconURL
-		case banner, bannerURL, screenshotURLs
+		case banner, bannerURL, screenshotURLs, screenshots
 	}
 
 	init(
@@ -288,6 +289,7 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 		bundleId: String? = nil,
 		iconURL: String,
 		bannerURL: String? = nil,
+		screenshotURLs: [String] = [],
 		downloadURL: String
 	) {
 		self.id = id
@@ -308,6 +310,7 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 		self.bundleId = bundleId
 		self.iconURL = iconURL
 		self.bannerURL = bannerURL
+		self.screenshotURLs = screenshotURLs
 		self.downloadURL = downloadURL
 	}
 
@@ -373,9 +376,14 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 			?? (try? c.decode(String.self, forKey: .icon))
 			?? ""
 
+		let decodedScreenshots = (try? c.decode([String].self, forKey: .screenshotURLs))
+			?? (try? c.decode([String].self, forKey: .screenshots))
+			?? []
+		self.screenshotURLs = decodedScreenshots.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
 		let decodedBanner = (try? c.decode(String.self, forKey: .bannerURL))
 			?? (try? c.decode(String.self, forKey: .banner))
-			?? (try? c.decode([String].self, forKey: .screenshotURLs))?.first
+			?? self.screenshotURLs.first
 		self.bannerURL = (decodedBanner?.isEmpty == false) ? decodedBanner : self.iconURL
 
 		self.downloadURL = (try? c.decode(String.self, forKey: .downloadURL))
@@ -398,22 +406,14 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 		try c.encodeIfPresent(updatedAt, forKey: .versionDate)
 		try c.encode(subtitle, forKey: .localizedDescription)
 		try c.encode(iconURL, forKey: .iconURL)
+		try c.encodeIfPresent(bannerURL, forKey: .bannerURL)
+		try c.encode(screenshotURLs, forKey: .screenshotURLs)
 		try c.encode(downloadURL, forKey: .downloadURL)
 	}
 
 	var hasDistinctBanner: Bool {
 		guard let b = bannerURL, !b.isEmpty else { return false }
 		return b != iconURL
-	}
-
-	var arabicCategoryLabel: String {
-		if category == "games" { return "ألعاب مهكرة" }
-		switch subCategory {
-		case "social": return "تطبيقات التواصل"
-		case "media": return "تطبيقات الترفيه"
-		case "design": return "تصميم وإنتاجية"
-		default: return "تطبيقات المعدلة"
-		}
 	}
 
 	var safeDescription: String {
@@ -1009,43 +1009,62 @@ class RoomStoreViewModel: ObservableObject {
 		bundleId: "com.burbn.instagram",
 		iconURL: "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/4b/98/0d/4b980d65-6b3e-8d1e-24a7-22e6f9814d12/Prod-0-0-1x_U007emarketing-0-7-0-85-220.png/512x512bb.jpg",
 		bannerURL: nil,
+		screenshotURLs: [],
 		downloadURL: ""
 	)
 
 	static let featuredStarterApps: [RoomStoreApp] = [instagramBeeApp]
 }
 
-// MARK: - 2. واجهة اليوم (Today) - مطابقة لتصميم الفيديو
+// MARK: - 2. واجهة اليوم (Today)
 struct RoomTodayView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@State private var selectedApp: RoomStoreApp? = nil
 	@State private var showSettings = false
 
+	private static var arabicTodayDate: String {
+		let formatter = DateFormatter()
+		formatter.locale = Locale(identifier: "ar")
+		formatter.dateFormat = "EEEE، d MMMM"
+		return formatter.string(from: Date())
+	}
+
 	var body: some View {
 		ScrollView(showsIndicators: false) {
-			VStack(alignment: .leading, spacing: 18) {
-				HStack {
-					Text("اليوم")
-						.font(.system(size: 34, weight: .bold))
-						.foregroundStyle(.white)
+			VStack(alignment: .leading, spacing: 22) {
+				// هيدر App Store العلوي (التاريخ + كلمة اليوم + زر الإعدادات)
+				HStack(alignment: .bottom) {
+					VStack(alignment: .leading, spacing: 2) {
+						Text(Self.arabicTodayDate)
+							.font(.caption.bold())
+							.foregroundStyle(.gray)
+						Text("اليوم")
+							.font(.system(size: 34, weight: .bold))
+							.foregroundStyle(.white)
+					}
 					Spacer()
 					Button {
 						showSettings = true
 					} label: {
 						Circle()
 							.fill(Color(white: 0.16))
-							.frame(width: 36, height: 36)
+							.frame(width: 38, height: 38)
 							.overlay(
 								Image(systemName: "gearshape.fill")
 									.font(.subheadline.bold())
 									.foregroundStyle(.white)
 							)
+							.overlay(
+								Circle()
+									.stroke(Color.white.opacity(0.12), lineWidth: 0.8)
+							)
 					}
 				}
 				.padding(.horizontal, 16)
 
-				LazyVStack(spacing: 18) {
-					ForEach(viewModel.allApps) { app in
+				// بطاقات اليوم العمودية بنفس تصميم الفيديو
+				VStack(spacing: 20) {
+					ForEach(viewModel.todayFeatured) { app in
 						TodayVisualCard(
 							app: app,
 							viewModel: viewModel,
@@ -1055,6 +1074,58 @@ struct RoomTodayView: View {
 					}
 				}
 				.padding(.horizontal, 16)
+
+				if !viewModel.gamesList.isEmpty {
+					VStack(alignment: .leading, spacing: 14) {
+						HStack(spacing: 4) {
+							Text("أبرز الألعاب")
+								.font(.title2.bold())
+								.foregroundStyle(.white)
+							Image(systemName: "chevron.left")
+								.font(.headline.bold())
+								.foregroundStyle(.gray)
+						}
+						.padding(.horizontal)
+
+						VStack(spacing: 12) {
+							ForEach(viewModel.gamesList.prefix(4)) { game in
+								RoomStoreAppRow(
+									app: game,
+									viewModel: viewModel,
+									onOpenDetail: { selectedApp = game },
+									onInstallTap: { viewModel.enqueueOrStartInstall(app: game) }
+								)
+								.padding(.horizontal)
+							}
+						}
+					}
+				}
+
+				if !viewModel.appsList.isEmpty {
+					VStack(alignment: .leading, spacing: 14) {
+						HStack(spacing: 4) {
+							Text("أبرز التطبيقات")
+								.font(.title2.bold())
+								.foregroundStyle(.white)
+							Image(systemName: "chevron.left")
+								.font(.headline.bold())
+								.foregroundStyle(.gray)
+						}
+						.padding(.horizontal)
+
+						VStack(spacing: 12) {
+							ForEach(viewModel.appsList.prefix(6)) { app in
+								RoomStoreAppRow(
+									app: app,
+									viewModel: viewModel,
+									onOpenDetail: { selectedApp = app },
+									onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+								)
+								.padding(.horizontal)
+							}
+						}
+					}
+				}
 			}
 			.padding(.top, 10)
 			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
@@ -1103,8 +1174,8 @@ struct TodayVisualCard: View {
 						image
 							.resizable()
 							.scaledToFill()
-							.blur(radius: 28)
-							.opacity(0.68)
+							.blur(radius: 26)
+							.opacity(0.70)
 					} placeholder: {
 						LinearGradient(
 							colors: [Color(red: 0.08, green: 0.22, blue: 0.38), Color(white: 0.06)],
@@ -1126,7 +1197,7 @@ struct TodayVisualCard: View {
 				.frame(height: 430)
 			}
 
-			// تدرج داكن ناعم بالأسفل لوضوح النصوص وشريط التثبيت
+			// تدرج داكن ناعم بالأسفل لوضوح النصوص وزر التثبيت
 			LinearGradient(
 				stops: [
 					.init(color: .black.opacity(0.08), location: 0.0),
@@ -1159,21 +1230,21 @@ struct TodayVisualCard: View {
 
 				Spacer()
 
-				// العنوان العريض والوصف تحت الصورة
+				// العنوان العريض والوصف
 				VStack(alignment: .leading, spacing: 6) {
-					Text(app.subtitle)
+					Text(app.featuredTitle ?? app.subtitle)
 						.font(.system(size: 20, weight: .heavy))
 						.foregroundStyle(.white)
 						.lineLimit(2)
 						.multilineTextAlignment(.leading)
 
-					Text("نسخة معدلة • الإصدار \(app.version) (\(app.safeUpdatedAt))")
+					Text(app.subtitle)
 						.font(.caption.weight(.medium))
 						.foregroundStyle(.white.opacity(0.78))
 						.lineLimit(1)
 				}
 
-				// شريط التطبيق السفلي (أيقونة + اسم وفئة + زر تثبيت)
+				// شريط التطبيق السفلي (أيقونة + اسم + زر تثبيت)
 				HStack(spacing: 12) {
 					RoomAppIconView(urlString: app.iconURL, size: 46, radius: 11)
 						.overlay(
@@ -1187,7 +1258,7 @@ struct TodayVisualCard: View {
 							.foregroundStyle(.white)
 							.lineLimit(1)
 
-						Text("\(app.arabicCategoryLabel) • \(app.version)")
+						Text("\(app.category == "games" ? "ألعاب مهكرة" : "تطبيقات") • \(app.version)")
 							.font(.caption2)
 							.foregroundStyle(.white.opacity(0.7))
 							.lineLimit(1)
@@ -1195,11 +1266,56 @@ struct TodayVisualCard: View {
 
 					Spacer()
 
-					TodayCardInstallButton(
-						app: app,
-						viewModel: viewModel,
-						onTap: onInstallTap
-					)
+					Button(action: onInstallTap) {
+						if viewModel.isAppQueued(app) {
+							HStack(spacing: 4) {
+								Image(systemName: "clock")
+									.font(.caption2)
+								Text("في الطابور")
+									.font(.caption.bold())
+							}
+							.padding(.horizontal, 14)
+							.padding(.vertical, 8)
+							.background(Color.white.opacity(0.16))
+							.foregroundStyle(.white.opacity(0.85))
+							.clipShape(Capsule())
+						} else if viewModel.isAppInProgress(app) {
+							ZStack {
+								Circle()
+									.stroke(Color.white.opacity(0.22), lineWidth: 2.5)
+								Circle()
+									.trim(from: 0, to: max(0.08, viewModel.progressValue))
+									.stroke(Color.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+									.rotationEffect(.degrees(-90))
+									.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
+								RoundedRectangle(cornerRadius: 2)
+									.fill(Color.white)
+									.frame(width: 8, height: 8)
+							}
+							.frame(width: 32, height: 32)
+						} else if viewModel.isAppOwned(app) {
+							Text("ممتلك")
+								.font(.subheadline.bold())
+								.padding(.horizontal, 18)
+								.padding(.vertical, 8)
+								.background(Color.white.opacity(0.18))
+								.foregroundStyle(.white.opacity(0.92))
+								.clipShape(Capsule())
+						} else {
+							Text("تثبيت")
+								.font(.subheadline.bold())
+								.padding(.horizontal, 22)
+								.padding(.vertical, 8)
+								.background(Color.white.opacity(0.24))
+								.background(.ultraThinMaterial)
+								.foregroundStyle(.white)
+								.clipShape(Capsule())
+								.overlay(
+									Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+								)
+						}
+					}
+					.buttonStyle(.plain)
 				}
 				.padding(.top, 2)
 			}
@@ -1216,65 +1332,6 @@ struct TodayVisualCard: View {
 		.onTapGesture {
 			onOpenDetail()
 		}
-	}
-}
-
-private struct TodayCardInstallButton: View {
-	let app: RoomStoreApp
-	@ObservedObject var viewModel: RoomStoreViewModel
-	var onTap: () -> Void
-
-	var body: some View {
-		Button(action: onTap) {
-			if viewModel.isAppQueued(app) {
-				HStack(spacing: 4) {
-					Image(systemName: "clock")
-						.font(.caption2)
-					Text("في الطابور")
-						.font(.caption.bold())
-				}
-				.padding(.horizontal, 14)
-				.padding(.vertical, 8)
-				.background(Color.white.opacity(0.16))
-				.foregroundStyle(.white.opacity(0.85))
-				.clipShape(Capsule())
-			} else if viewModel.isAppInProgress(app) {
-				ZStack {
-					Circle()
-						.stroke(Color.white.opacity(0.22), lineWidth: 2.5)
-					Circle()
-						.trim(from: 0, to: max(0.08, viewModel.progressValue))
-						.stroke(Color.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
-						.rotationEffect(.degrees(-90))
-						.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
-					RoundedRectangle(cornerRadius: 2)
-						.fill(Color.white)
-						.frame(width: 8, height: 8)
-				}
-				.frame(width: 32, height: 32)
-			} else if viewModel.isAppOwned(app) {
-				Text("ممتلك")
-					.font(.subheadline.bold())
-					.padding(.horizontal, 18)
-					.padding(.vertical, 8)
-					.background(Color.white.opacity(0.18))
-					.foregroundStyle(.white.opacity(0.92))
-					.clipShape(Capsule())
-			} else {
-				Text("تثبيت")
-					.font(.subheadline.bold())
-					.padding(.horizontal, 22)
-					.padding(.vertical, 8)
-					.background(Color.white.opacity(0.24))
-					.background(.ultraThinMaterial)
-					.foregroundStyle(.white)
-					.clipShape(Capsule())
-					.overlay(
-						Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7)
-					)
-			}
-		}
-		.buttonStyle(.plain)
 	}
 }
 
@@ -1767,7 +1824,7 @@ struct RoomSearchView: View {
 	}
 }
 
-// MARK: - 6. صفحة تفاصيل التطبيق + التوقيع الصامت والتثبيت الفوري
+// MARK: - 6. صفحة تفاصيل التطبيق + التوقيع الصامت والتثبيت الفوري + معاينة الصور والشرح
 struct RoomAppDetailView: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
@@ -1779,6 +1836,7 @@ struct RoomAppDetailView: View {
 	@State private var showReportAlert = false
 	@State private var showQueueSheet = false
 	@State private var selectedSimilarApp: RoomStoreApp? = nil
+	@State private var selectedScreenshotURL: String? = nil
 
 	@FetchRequest(
 		entity: CertificatePair.entity(),
@@ -1890,6 +1948,49 @@ struct RoomAppDetailView: View {
 						.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
 						if selectedTab == 0 {
+							// معاينة صور التطبيق (لقطات الشاشة)
+							if !app.screenshotURLs.isEmpty {
+								VStack(alignment: .leading, spacing: 10) {
+									Text("معاينة التطبيق")
+										.font(.title3.bold())
+										.foregroundStyle(.white)
+
+									ScrollView(.horizontal, showsIndicators: false) {
+										HStack(spacing: 12) {
+											ForEach(app.screenshotURLs, id: \.self) { shotURL in
+												Button {
+													selectedScreenshotURL = shotURL
+												} label: {
+													AsyncImage(url: URL(string: shotURL)) { phase in
+														switch phase {
+														case .success(let image):
+															image
+																.resizable()
+																.scaledToFill()
+														default:
+															RoundedRectangle(cornerRadius: 18, style: .continuous)
+																.fill(Color(white: 0.14))
+																.overlay(
+																	ProgressView()
+																		.tint(.white)
+																)
+														}
+													}
+													.frame(width: 195, height: 390)
+													.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+													.overlay(
+														RoundedRectangle(cornerRadius: 18, style: .continuous)
+															.stroke(Color.white.opacity(0.14), lineWidth: 0.8)
+													)
+												}
+												.buttonStyle(.plain)
+											}
+										}
+									}
+								}
+							}
+
+							// شرح التطبيق ومميزاته
 							VStack(alignment: .leading, spacing: 8) {
 								Text("عن التطبيق")
 									.font(.title3.bold())
@@ -1898,8 +1999,12 @@ struct RoomAppDetailView: View {
 								Text(app.safeDescription)
 									.font(.subheadline)
 									.foregroundStyle(Color.white.opacity(0.85))
-									.lineSpacing(5)
+									.lineSpacing(6)
 							}
+							.padding(14)
+							.frame(maxWidth: .infinity, alignment: .leading)
+							.background(Color(white: 0.11))
+							.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
 							VStack(alignment: .leading, spacing: 10) {
 								Text("المواصفات")
@@ -2185,6 +2290,37 @@ struct RoomAppDetailView: View {
 		}
 		.sheet(item: $selectedSimilarApp) { nextApp in
 			RoomAppDetailView(app: nextApp, viewModel: viewModel)
+		}
+		.fullScreenCover(isPresented: Binding(
+			get: { selectedScreenshotURL != nil },
+			set: { if !$0 { selectedScreenshotURL = nil } }
+		)) {
+			ZStack(alignment: .topLeading) {
+				Color.black.ignoresSafeArea()
+				if let urlStr = selectedScreenshotURL, let url = URL(string: urlStr) {
+					AsyncImage(url: url) { image in
+						image
+							.resizable()
+							.scaledToFit()
+							.frame(maxWidth: .infinity, maxHeight: .infinity)
+					} placeholder: {
+						ProgressView().tint(.white)
+					}
+				}
+				Button {
+					selectedScreenshotURL = nil
+				} label: {
+					Circle()
+						.fill(Color.white.opacity(0.18))
+						.frame(width: 38, height: 38)
+						.overlay(
+							Image(systemName: "xmark")
+								.font(.subheadline.bold())
+								.foregroundStyle(.white)
+						)
+				}
+				.padding(20)
+			}
 		}
 		.alert("تنبيه التثبيت", isPresented: Binding(
 			get: { viewModel.errorMessage != nil },
