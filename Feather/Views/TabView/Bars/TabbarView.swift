@@ -95,7 +95,7 @@ struct TabbarView: View {
 				.transition(.move(edge: .bottom).combined(with: .opacity))
 			}
 
-			// شاشة تحديث متجر Room الكاملة عند توفر إصدار جديد
+			// شاشة تحديث متجر Room عند توفر إصدار جديد
 			if let storeUpdate = roomStoreVM.availableStoreUpdate {
 				RoomSelfUpdateView(
 					updateInfo: storeUpdate,
@@ -168,6 +168,30 @@ struct TabbarView: View {
 	}
 }
 
+// MARK: - زر أيقونة التطبيق الدائري لفتح الإعدادات
+struct RoomAppIconSettingsButton: View {
+	var action: () -> Void
+
+	var body: some View {
+		Button(action: action) {
+			ZStack {
+				Circle()
+					.fill(Color(white: 0.14))
+					.frame(width: 42, height: 42)
+					.overlay(
+						Circle()
+							.stroke(Color.accentColor.opacity(0.35), lineWidth: 1.2)
+					)
+					.shadow(color: Color.accentColor.opacity(0.18), radius: 8, y: 2)
+
+				FRAppIconView(size: 32)
+					.clipShape(Circle())
+			}
+		}
+		.buttonStyle(.plain)
+	}
+}
+
 // MARK: - مشغل التثبيت المخفي
 struct RoomHiddenWebInstallerView: UIViewRepresentable {
 	let url: URL
@@ -230,7 +254,6 @@ struct RoomSelfUpdateView: View {
 		ZStack {
 			Color.black.ignoresSafeArea()
 
-			// توهج علوي ناعم خلف الأيقونة
 			RadialGradient(
 				colors: [Color.accentColor.opacity(0.22), Color.clear],
 				center: .top,
@@ -242,7 +265,6 @@ struct RoomSelfUpdateView: View {
 			VStack(spacing: 24) {
 				Spacer()
 
-				// أيقونة التحديث الدائرية بالسهم للأعلى
 				ZStack {
 					Circle()
 						.fill(Color.accentColor.opacity(0.14))
@@ -264,7 +286,6 @@ struct RoomSelfUpdateView: View {
 						.foregroundStyle(.black)
 				}
 
-				// شارة رقم الإصدار الجديد
 				Text("الإصدار: \(updateInfo.version)")
 					.font(.caption.bold())
 					.foregroundStyle(Color.accentColor)
@@ -273,7 +294,6 @@ struct RoomSelfUpdateView: View {
 					.background(Color.accentColor.opacity(0.16))
 					.clipShape(Capsule())
 
-				// العنوان والوصف
 				VStack(spacing: 12) {
 					Text(updateInfo.title ?? "تحديث جديد متاح! 🚀")
 						.font(.system(size: 28, weight: .heavy))
@@ -288,7 +308,6 @@ struct RoomSelfUpdateView: View {
 						.padding(.horizontal, 26)
 				}
 
-				// زر "حدّث الآن"
 				Button {
 					if viewModel.storeUpdateReadyToPrompt {
 						viewModel.reopenNativeInstallPrompt()
@@ -329,11 +348,9 @@ struct RoomSelfUpdateView: View {
 				.padding(.horizontal, 28)
 				.padding(.top, 6)
 
-				// شريط التقدم (الشرطة) + الدائرة الدوارة ونسبة التحديث أسفل الزر
 				if viewModel.isUpdatingStore {
 					VStack(spacing: 12) {
 						HStack(spacing: 10) {
-							// دائرة تقدم دوّارة حول النسبة المئوية
 							ZStack {
 								Circle()
 									.stroke(Color.white.opacity(0.15), lineWidth: 3)
@@ -356,7 +373,6 @@ struct RoomSelfUpdateView: View {
 								.foregroundStyle(Color.accentColor)
 						}
 
-						// شريط التقدم الأفقي (الشرطة)
 						GeometryReader { geo in
 							ZStack(alignment: .leading) {
 								Capsule()
@@ -390,7 +406,6 @@ struct RoomSelfUpdateView: View {
 
 				Spacer()
 
-				// زر "لاحقاً" يظهر فقط إذا لم يكن التحديث إجبارياً
 				if updateInfo.forceUpdate == false && !viewModel.isUpdatingStore {
 					Button {
 						viewModel.availableStoreUpdate = nil
@@ -430,15 +445,8 @@ struct RoomSourcesAndLibraryView: View {
 				}
 				.pickerStyle(.segmented)
 
-				Button {
+				RoomAppIconSettingsButton {
 					showSettings = true
-				} label: {
-					Image(systemName: "gearshape.fill")
-						.font(.subheadline)
-						.foregroundStyle(.white)
-						.frame(width: 32, height: 32)
-						.background(Color(white: 0.16))
-						.clipShape(Circle())
 				}
 			}
 			.padding(.horizontal)
@@ -493,7 +501,7 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 	enum CodingKeys: String, CodingKey {
 		case name, type, bundleID, bundleIdentifier, version, versionDate, fullDate
 		case size, down, downloadURL, localizedDescription, icon, iconURL
-		case banner, bannerURL, screenshotURLs, screenshots
+		case banner, bannerURL, screenshotURLs, screenshots, screenshot, images, previews
 	}
 
 	init(
@@ -604,6 +612,9 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 
 		let decodedScreenshots = (try? c.decode([String].self, forKey: .screenshotURLs))
 			?? (try? c.decode([String].self, forKey: .screenshots))
+			?? (try? c.decode([String].self, forKey: .screenshot))
+			?? (try? c.decode([String].self, forKey: .images))
+			?? (try? c.decode([String].self, forKey: .previews))
 			?? []
 		self.screenshotURLs = decodedScreenshots.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -742,7 +753,6 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var progressValue: Double = 0.0
 	@Published var errorMessage: String? = nil
 
-	// حالات تحديث متجر Room نفسه
 	@Published var availableStoreUpdate: RoomStoreUpdateInfo? = nil
 	@Published var isUpdatingStore: Bool = false
 	@Published var storeUpdateProgress: Double = 0.0
@@ -783,7 +793,6 @@ class RoomStoreViewModel: ObservableObject {
 		self.storedContext = context
 	}
 
-	/// فحص وجود إصدار أحدث لمتجر Room نفسه من ملف update.json
 	func checkForStoreSelfUpdate() async {
 		guard let url = URL(string: "\(storeSelfUpdateURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 		do {
@@ -800,11 +809,9 @@ class RoomStoreViewModel: ObservableObject {
 				self.availableStoreUpdate = nil
 			}
 		} catch {
-			// تجاهل صامت إذا لم يتم إنشاء update.json بعد
 		}
 	}
 
-	/// تحميل وتوقيع وتثبيت تحديث متجر Room عند الضغط على "حدّث الآن"
 	func startStoreSelfUpdate(
 		info: RoomStoreUpdateInfo,
 		certificate: CertificatePair?,
@@ -1562,41 +1569,28 @@ struct RoomTodayView: View {
 	@State private var selectedApp: RoomStoreApp? = nil
 	@State private var showSettings = false
 
-	private static var arabicTodayDate: String {
-		let formatter = DateFormatter()
-		formatter.locale = Locale(identifier: "ar")
-		formatter.dateFormat = "EEEE، d MMMM"
-		return formatter.string(from: Date())
-	}
-
 	var body: some View {
 		ScrollView(showsIndicators: false) {
 			VStack(alignment: .leading, spacing: 22) {
-				HStack(alignment: .bottom) {
-					VStack(alignment: .leading, spacing: 2) {
-						Text(Self.arabicTodayDate)
-							.font(.caption.bold())
-							.foregroundStyle(.gray)
-						Text("اليوم")
-							.font(.system(size: 34, weight: .bold))
-							.foregroundStyle(.white)
-					}
+				// الهيدر العلوي: كبسولة "اليوم" على اليمين (بدون تاريخ) + أيقونة التطبيق الدائرية على اليسار
+				HStack(alignment: .center) {
+					Text("اليوم")
+						.font(.system(size: 26, weight: .heavy))
+						.foregroundStyle(.white)
+						.padding(.horizontal, 22)
+						.padding(.vertical, 9)
+						.background(Color(white: 0.13))
+						.clipShape(Capsule())
+						.overlay(
+							Capsule()
+								.stroke(Color.white.opacity(0.12), lineWidth: 0.8)
+						)
+						.shadow(color: Color.accentColor.opacity(0.16), radius: 10, y: 3)
+
 					Spacer()
-					Button {
+
+					RoomAppIconSettingsButton {
 						showSettings = true
-					} label: {
-						Circle()
-							.fill(Color(white: 0.16))
-							.frame(width: 38, height: 38)
-							.overlay(
-								Image(systemName: "gearshape.fill")
-									.font(.subheadline.bold())
-									.foregroundStyle(.white)
-							)
-							.overlay(
-								Circle()
-									.stroke(Color.white.opacity(0.12), lineWidth: 0.8)
-							)
 					}
 				}
 				.padding(.horizontal, 16)
@@ -1903,17 +1897,8 @@ struct RoomAppsView: View {
 						.font(.system(size: 34, weight: .bold))
 						.foregroundStyle(.white)
 					Spacer()
-					Button {
+					RoomAppIconSettingsButton {
 						showSettings = true
-					} label: {
-						Circle()
-							.fill(Color(white: 0.16))
-							.frame(width: 36, height: 36)
-							.overlay(
-								Image(systemName: "gearshape.fill")
-									.font(.subheadline)
-									.foregroundStyle(.white)
-							)
 					}
 				}
 				.padding(.horizontal)
@@ -2012,17 +1997,8 @@ struct RoomGamesView: View {
 						.font(.system(size: 34, weight: .bold))
 						.foregroundStyle(.white)
 					Spacer()
-					Button {
+					RoomAppIconSettingsButton {
 						showSettings = true
-					} label: {
-						Circle()
-							.fill(Color(white: 0.16))
-							.frame(width: 36, height: 36)
-							.overlay(
-								Image(systemName: "gearshape.fill")
-									.font(.subheadline)
-									.foregroundStyle(.white)
-							)
 					}
 				}
 				.padding(.horizontal)
@@ -2190,13 +2166,8 @@ struct RoomSearchView: View {
 						.font(.system(size: 34, weight: .bold))
 						.foregroundStyle(.white)
 					Spacer()
-					Button {
+					RoomAppIconSettingsButton {
 						showSettings = true
-					} label: {
-						Circle()
-							.fill(Color.white.opacity(0.15))
-							.frame(width: 36, height: 36)
-							.overlay(Image(systemName: "gearshape.fill").foregroundStyle(.white))
 					}
 				}
 				.padding(.horizontal)
