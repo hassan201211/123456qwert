@@ -630,22 +630,22 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 			?? (try? c.decode(String.self, forKey: .icon))
 			?? ""
 
-		let decodedScreenshots = (try? c.decode([String].self, forKey: .screenshotURLs))
-			?? (try? c.decode([String].self, forKey: .screenshots))
-			?? (try? c.decode([String].self, forKey: .screenshot))
-			?? (try? c.decode([String].self, forKey: .images))
-			?? (try? c.decode([String].self, forKey: .previews))
-			?? []
-		self.screenshotURLs = decodedScreenshots.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+		let s1 = try? c.decode([String].self, forKey: .screenshotURLs)
+		let s2 = try? c.decode([String].self, forKey: .screenshots)
+		let s3 = try? c.decode([String].self, forKey: .screenshot)
+		let s4 = try? c.decode([String].self, forKey: .images)
+		let s5 = try? c.decode([String].self, forKey: .previews)
+		let decodedScreenshots: [String] = s1 ?? s2 ?? s3 ?? s4 ?? s5 ?? []
+		self.screenshotURLs = decodedScreenshots.filter { !$0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty }
 
-		let decodedBanner = (try? c.decode(String.self, forKey: .bannerURL))
-			?? (try? c.decode(String.self, forKey: .banner))
-			?? self.screenshotURLs.first
+		let b1 = try? c.decode(String.self, forKey: .bannerURL)
+		let b2 = try? c.decode(String.self, forKey: .banner)
+		let decodedBanner = b1 ?? b2 ?? self.screenshotURLs.first
 		self.bannerURL = (decodedBanner?.isEmpty == false) ? decodedBanner : self.iconURL
 
-		self.downloadURL = (try? c.decode(String.self, forKey: .downloadURL))
-			?? (try? c.decode(String.self, forKey: .down))
-			?? ""
+		let d1 = try? c.decode(String.self, forKey: .downloadURL)
+		let d2 = try? c.decode(String.self, forKey: .down)
+		self.downloadURL = d1 ?? d2 ?? ""
 
 		self.featured = nil
 		self.featuredTitle = resolvedName
@@ -822,7 +822,6 @@ class RoomStoreViewModel: ObservableObject {
 		self.storedContext = context
 	}
 
-	/// إرجاع صور المعاينة من apps.json أو من ذاكرة الجلب التلقائي
 	func screenshots(for app: RoomStoreApp) -> [String] {
 		if !app.screenshotURLs.isEmpty {
 			return app.screenshotURLs
@@ -830,7 +829,6 @@ class RoomStoreViewModel: ObservableObject {
 		return fetchedScreenshotsByBundle[app.safeBundleId] ?? []
 	}
 
-	/// جلب صور المعاينة الحقيقية تلقائياً من App Store عبر bundleID إذا لم تكن مضافة في apps.json
 	func loadScreenshotsIfNeeded(for app: RoomStoreApp) async {
 		if !app.screenshotURLs.isEmpty { return }
 		let key = app.safeBundleId
@@ -848,7 +846,6 @@ class RoomStoreViewModel: ObservableObject {
 			}
 		}
 
-		// بحث احتياطي باسم التطبيق في حال كان معرف الحزمة مخصصاً
 		if resolvedURLs.isEmpty,
 		   let encodedName = app.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
 		   let searchURL = URL(string: "https://itunes.apple.com/search?term=\(encodedName)&entity=software&limit=1") {
@@ -2525,7 +2522,6 @@ struct RoomAppDetailView: View {
 						.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
 						if selectedTab == 0 {
-							// معرض صور المعاينة (يجلب الصور تلقائياً لأي تطبيق في apps.json)
 							if !displayScreenshots.isEmpty {
 								VStack(alignment: .leading, spacing: 10) {
 									Text("معاينة التطبيق")
