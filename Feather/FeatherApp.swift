@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UserNotifications
 import Nuke
 import IDeviceSwift
 import OSLog
@@ -26,7 +27,6 @@ struct FeatherApp: App {
                 DownloadHeaderView(downloadManager: downloadManager)
                     .transition(.move(edge: .top).combined(with: .opacity))
                 
-                // هنا الحل: استخدام شريط النظام الأساسي فقط ليطابق متجر آبل وإلغاء الشريط المزدوج
                 TabbarView()
                     .environment(\.managedObjectContext, storage.context)
                     .onOpenURL(perform: _handleURL)
@@ -132,14 +132,24 @@ struct FeatherApp: App {
     }
 }
 
-class AppDelegate: NSObject, UIApplicationDelegate {
+class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
         _createPipeline()
         _createDocumentsDirectories()
         ResetView.clearWorkCache()
         _addDefaultCertificates()
         return true
     }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound, .badge])
+    }
+
     private func _createPipeline() {
         DataLoader.sharedUrlCache.diskCapacity = 0
         let pipeline = ImagePipeline {
