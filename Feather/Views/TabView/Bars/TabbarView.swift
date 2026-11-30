@@ -1032,7 +1032,7 @@ struct RoomTodayView: View {
 	var body: some View {
 		ScrollView(showsIndicators: false) {
 			VStack(alignment: .leading, spacing: 22) {
-				// هيدر App Store العلوي (التاريخ + كلمة اليوم + زر الإعدادات)
+				// الهيدر العلوي مثل App Store (التاريخ + كلمة اليوم + زر الإعدادات)
 				HStack(alignment: .bottom) {
 					VStack(alignment: .leading, spacing: 2) {
 						Text(Self.arabicTodayDate)
@@ -1398,7 +1398,7 @@ struct RoomAppsView: View {
 									.font(.subheadline.bold())
 									.padding(.horizontal, 18)
 									.padding(.vertical, 9)
-									.background(isSelected ? Color.blue : Color(white: 0.16))
+									.background(isSelected ? Color.accentColor : Color(white: 0.16))
 									.foregroundStyle(.white)
 									.clipShape(Capsule())
 							}
@@ -1588,7 +1588,7 @@ struct FeaturedHorizontalCard: View {
 					VStack(alignment: .leading, spacing: 3) {
 						Text(badge)
 							.font(.caption.bold())
-							.foregroundStyle(.blue)
+							.foregroundStyle(Color.accentColor)
 						Text(app.name)
 							.font(.title3.bold())
 							.foregroundStyle(.white)
@@ -1703,7 +1703,7 @@ struct RoomSearchView: View {
 								withAnimation { selectedCategory = nil }
 							}
 							.font(.subheadline)
-							.foregroundStyle(.blue)
+							.foregroundStyle(Color.accentColor)
 						}
 					}
 					.padding(.horizontal)
@@ -1730,8 +1730,8 @@ struct RoomSearchView: View {
 												.font(.system(size: 10, weight: .bold))
 												.padding(.horizontal, 6)
 												.padding(.vertical, 2)
-												.background(Color.blue.opacity(0.25))
-												.foregroundStyle(.blue)
+												.background(Color.accentColor.opacity(0.25))
+												.foregroundStyle(Color.accentColor)
 												.clipShape(RoundedRectangle(cornerRadius: 4))
 												.padding(.top, 2)
 										}
@@ -2058,8 +2058,8 @@ struct RoomAppDetailView: View {
 									.font(.caption.bold())
 									.padding(.horizontal, 12)
 									.padding(.vertical, 7)
-									.background(Color.blue.opacity(0.22))
-									.foregroundStyle(.blue)
+									.background(Color.accentColor.opacity(0.22))
+									.foregroundStyle(Color.accentColor)
 									.clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 								}
 							}
@@ -2200,7 +2200,7 @@ struct RoomAppDetailView: View {
 						ZStack(alignment: .leading) {
 							if isThisAppActive && (viewModel.installStage == .downloading || viewModel.installStage == .signing) {
 								GeometryReader { geo in
-									Color.blue.opacity(0.32)
+									Color.accentColor.opacity(0.32)
 										.frame(width: geo.size.width * viewModel.progressValue)
 										.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
 								}
@@ -2245,7 +2245,7 @@ struct RoomAppDetailView: View {
 								? Color.gray
 								: (isThisAppActive && viewModel.installStage == .installed
 									? Color.green
-									: (isThisAppActive && viewModel.installStage != .installing ? Color(white: 0.16) : Color.blue))
+									: (isThisAppActive && viewModel.installStage != .installing ? Color(white: 0.16) : Color.accentColor))
 						)
 						.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 					}
@@ -2411,7 +2411,7 @@ struct RoomInstallQueueSheet: View {
 									} else if viewModel.installStage == .installing {
 										Text("جارِ تثبيت التطبيق...")
 											.font(.caption)
-											.foregroundStyle(.blue)
+											.foregroundStyle(Color.accentColor)
 									} else if viewModel.installStage == .downloading {
 										Text("جارِ التحميل \(percentInt)%")
 											.font(.caption)
@@ -2428,7 +2428,7 @@ struct RoomInstallQueueSheet: View {
 												.fill(Color.white.opacity(0.14))
 												.frame(height: 3.5)
 											Capsule()
-												.fill(viewModel.installStage == .installed ? Color.green : Color.blue)
+												.fill(viewModel.installStage == .installed ? Color.green : Color.accentColor)
 												.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 3.5)
 										}
 									}
@@ -2526,8 +2526,8 @@ struct RoomFloatingInstallBar: View {
 									.font(.system(size: 10, weight: .bold))
 									.padding(.horizontal, 6)
 									.padding(.vertical, 2)
-									.background(Color.blue.opacity(0.28))
-									.foregroundStyle(.blue)
+									.background(Color.accentColor.opacity(0.28))
+									.foregroundStyle(Color.accentColor)
 									.clipShape(Capsule())
 							}
 						}
@@ -2564,7 +2564,7 @@ struct RoomFloatingInstallBar: View {
 									.fill(Color.white.opacity(0.14))
 									.frame(height: 3.5)
 								Capsule()
-									.fill(viewModel.installStage == .installed || viewModel.installStage == .installing ? Color.green : Color.blue)
+									.fill(viewModel.installStage == .installed || viewModel.installStage == .installing ? Color.green : Color.accentColor)
 									.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 3.5)
 									.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
 							}
@@ -2583,7 +2583,7 @@ struct RoomFloatingInstallBar: View {
 						.font(.caption.bold())
 						.padding(.horizontal, 12)
 						.padding(.vertical, 6)
-						.background(Color.blue)
+						.background(Color.accentColor)
 						.foregroundStyle(.white)
 						.clipShape(Capsule())
 				}
@@ -2641,11 +2641,11 @@ struct RoomAppActionBadge: View {
 						.stroke(Color.white.opacity(0.18), lineWidth: 2.5)
 					Circle()
 						.trim(from: 0, to: max(0.08, viewModel.progressValue))
-						.stroke(Color.blue, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+						.stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
 						.rotationEffect(.degrees(-90))
 						.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
 					RoundedRectangle(cornerRadius: 2)
-						.fill(Color.blue)
+						.fill(Color.accentColor)
 						.frame(width: 8, height: 8)
 				}
 				.frame(width: 30, height: 30)
@@ -2663,7 +2663,7 @@ struct RoomAppActionBadge: View {
 					.padding(.horizontal, 18)
 					.padding(.vertical, 6)
 					.background(lightStyle ? Color.white.opacity(0.24) : Color.white.opacity(0.15))
-					.foregroundStyle(lightStyle ? .white : .blue)
+					.foregroundStyle(lightStyle ? .white : Color.accentColor)
 					.clipShape(Capsule())
 			}
 		}
