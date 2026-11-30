@@ -9,6 +9,7 @@ import SwiftUI
 import UIKit
 import WebKit
 import CoreData
+import UserNotifications
 import NimbleViews
 import IDeviceSwift
 
@@ -22,6 +23,7 @@ struct TabbarView: View {
 	@State private var showInstallQueueSheet = false
 
 	@Environment(\.managedObjectContext) private var viewContext
+	@Environment(\.scenePhase) private var scenePhase
 
 	@FetchRequest(
 		entity: Signed.entity(),
@@ -55,7 +57,6 @@ struct TabbarView: View {
 
 	var body: some View {
 		ZStack(alignment: .bottom) {
-			// شريط التنقل السفلي الأصلي بدون أي تغيير
 			TabView(selection: $selectedTab) {
 				ForEach(TabEnum.defaultTabs, id: \.hashValue) { tab in
 					tabContent(for: tab)
@@ -66,7 +67,6 @@ struct TabbarView: View {
 				}
 			}
 
-			// مشغل التثبيت المخفي لالتقاط رابط itms-services وإظهار نافذة التثبيت الوسطية داخل التطبيق
 			if let endpointURL = roomStoreVM.silentWebEndpointURL {
 				RoomHiddenWebInstallerView(
 					url: endpointURL,
@@ -77,8 +77,9 @@ struct TabbarView: View {
 				.allowsHitTesting(false)
 			}
 
-			// الشريط العائم فوق شريط التنقل السفلي (الضغط عليه يفتح طابور التثبيت)
-			if roomStoreVM.installStage != .idle, let activeApp = roomStoreVM.activeApp {
+			if roomStoreVM.installStage != .idle,
+			   roomStoreVM.availableStoreUpdate == nil,
+			   let activeApp = roomStoreVM.activeApp {
 				RoomFloatingInstallBar(
 					app: activeApp,
 					viewModel: roomStoreVM,
@@ -93,13 +94,37 @@ struct TabbarView: View {
 				.padding(.bottom, 64)
 				.transition(.move(edge: .bottom).combined(with: .opacity))
 			}
+
+			// شاشة تحديث متجر Room الكاملة عند توفر إصدار جديد
+			if let storeUpdate = roomStoreVM.availableStoreUpdate {
+				RoomSelfUpdateView(
+					updateInfo: storeUpdate,
+					viewModel: roomStoreVM,
+					certificate: activeCertificate,
+					context: viewContext
+				)
+				.transition(.opacity)
+				.zIndex(999)
+			}
 		}
 		.animation(.spring(response: 0.35, dampingFraction: 0.85), value: roomStoreVM.installStage)
+		.animation(.easeInOut(duration: 0.25), value: roomStoreVM.availableStoreUpdate)
 		.task {
 			Self.applyOptimalInstallDefaults()
 			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
+			await roomStoreVM.checkForStoreSelfUpdate()
 			await roomStoreVM.fetchApps()
+			await roomStoreVM.fetchAdminPanelNotifications()
+		}
+		.onChange(of: scenePhase) { newPhase in
+			if newPhase == .active {
+				Task {
+					await roomStoreVM.checkForStoreSelfUpdate()
+					await roomStoreVM.fetchApps()
+					await roomStoreVM.fetchAdminPanelNotifications()
+				}
+			}
 		}
 		.onChange(of: signedApps.count) { _ in
 			roomStoreVM.syncOwnedFromSigned(signedApps)
@@ -143,7 +168,7 @@ struct TabbarView: View {
 	}
 }
 
-// MARK: - مشغل التثبيت المخفي (يلتقط رابط itms-services بدون إظهار صفحة الويب)
+// MARK: - مشغل التثبيت المخفي
 struct RoomHiddenWebInstallerView: UIViewRepresentable {
 	let url: URL
 	let triggerID: UUID
@@ -187,6 +212,199 @@ struct RoomHiddenWebInstallerView: UIViewRepresentable {
 			}
 			decisionHandler(.allow)
 		}
+	}
+}
+
+// MARK: - شاشة تحديث متجر Room (زر حدّث الآن + شريط التقدم + النسبة الدوّارة)
+struct RoomSelfUpdateView: View {
+	let updateInfo: RoomStoreUpdateInfo
+	@ObservedObject var viewModel: RoomStoreViewModel
+	let certificate: CertificatePair?
+	let context: NSManagedObjectContext
+
+	private var percentInt: Int {
+		Int(min(max(viewModel.storeUpdateProgress * 100, 0), 100))
+	}
+
+	var body: some View {
+		ZStack {
+			Color.black.ignoresSafeArea()
+
+			// توهج علوي ناعم خلف الأيقونة
+			RadialGradient(
+				colors: [Color.accentColor.opacity(0.22), Color.clear],
+				center: .top,
+				startRadius: 20,
+				endRadius: 340
+			)
+			.ignoresSafeArea()
+
+			VStack(spacing: 24) {
+				Spacer()
+
+				// أيقونة التحديث الدائرية بالسهم للأعلى
+				ZStack {
+					Circle()
+						.fill(Color.accentColor.opacity(0.14))
+						.frame(width: 112, height: 112)
+
+					Circle()
+						.fill(
+							LinearGradient(
+								colors: [Color.accentColor, Color(red: 0.05, green: 0.68, blue: 0.92)],
+								startPoint: .topLeading,
+								endPoint: .bottomTrailing
+							)
+						)
+						.frame(width: 74, height: 74)
+						.shadow(color: Color.accentColor.opacity(0.45), radius: 16, y: 6)
+
+					Image(systemName: "arrow.up")
+						.font(.system(size: 32, weight: .bold))
+						.foregroundStyle(.black)
+				}
+
+				// شارة رقم الإصدار الجديد
+				Text("الإصدار: \(updateInfo.version)")
+					.font(.caption.bold())
+					.foregroundStyle(Color.accentColor)
+					.padding(.horizontal, 14)
+					.padding(.vertical, 6)
+					.background(Color.accentColor.opacity(0.16))
+					.clipShape(Capsule())
+
+				// العنوان والوصف
+				VStack(spacing: 12) {
+					Text(updateInfo.title ?? "تحديث جديد متاح! 🚀")
+						.font(.system(size: 28, weight: .heavy))
+						.foregroundStyle(.white)
+						.multilineTextAlignment(.center)
+
+					Text(updateInfo.message ?? "يتوفر الآن إصدار جديد من التطبيق بمميزات أفضل وحماية أقوى. يرجى التحديث فوراً للاستمرار في استخدام التطبيق بشكل سليم.")
+						.font(.subheadline)
+						.foregroundStyle(Color.white.opacity(0.75))
+						.multilineTextAlignment(.center)
+						.lineSpacing(6)
+						.padding(.horizontal, 26)
+				}
+
+				// زر "حدّث الآن"
+				Button {
+					if viewModel.storeUpdateReadyToPrompt {
+						viewModel.reopenNativeInstallPrompt()
+					} else {
+						viewModel.startStoreSelfUpdate(
+							info: updateInfo,
+							certificate: certificate,
+							context: context
+						)
+					}
+				} label: {
+					HStack(spacing: 10) {
+						if viewModel.isUpdatingStore && !viewModel.storeUpdateReadyToPrompt {
+							ProgressView()
+								.tint(.black)
+						} else {
+							Image(systemName: "arrow.down.circle.fill")
+								.font(.title3)
+						}
+
+						Text(viewModel.storeUpdateReadyToPrompt ? "تأكيد التثبيت الآن" : (viewModel.isUpdatingStore ? "جارِ التحديث..." : "حدّث الآن"))
+							.font(.headline.bold())
+					}
+					.foregroundStyle(.black)
+					.frame(maxWidth: .infinity)
+					.frame(height: 54)
+					.background(
+						LinearGradient(
+							colors: [Color.accentColor, Color(red: 0.12, green: 0.78, blue: 0.96)],
+							startPoint: .leading,
+							endPoint: .trailing
+						)
+					)
+					.clipShape(Capsule())
+					.shadow(color: Color.accentColor.opacity(0.35), radius: 14, y: 6)
+				}
+				.disabled(viewModel.isUpdatingStore && !viewModel.storeUpdateReadyToPrompt)
+				.padding(.horizontal, 28)
+				.padding(.top, 6)
+
+				// شريط التقدم (الشرطة) + الدائرة الدوارة ونسبة التحديث أسفل الزر
+				if viewModel.isUpdatingStore {
+					VStack(spacing: 12) {
+						HStack(spacing: 10) {
+							// دائرة تقدم دوّارة حول النسبة المئوية
+							ZStack {
+								Circle()
+									.stroke(Color.white.opacity(0.15), lineWidth: 3)
+								Circle()
+									.trim(from: 0, to: max(0.06, viewModel.storeUpdateProgress))
+									.stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+									.rotationEffect(.degrees(-90))
+									.animation(.easeOut(duration: 0.25), value: viewModel.storeUpdateProgress)
+							}
+							.frame(width: 24, height: 24)
+
+							Text(viewModel.storeUpdateStageText)
+								.font(.subheadline.weight(.medium))
+								.foregroundStyle(.white.opacity(0.9))
+
+							Spacer()
+
+							Text("\(percentInt)%")
+								.font(.system(.subheadline, design: .monospaced).bold())
+								.foregroundStyle(Color.accentColor)
+						}
+
+						// شريط التقدم الأفقي (الشرطة)
+						GeometryReader { geo in
+							ZStack(alignment: .leading) {
+								Capsule()
+									.fill(Color.white.opacity(0.14))
+									.frame(height: 8)
+
+								Capsule()
+									.fill(
+										LinearGradient(
+											colors: [Color.accentColor, Color(red: 0.12, green: 0.78, blue: 0.96)],
+											startPoint: .leading,
+											endPoint: .trailing
+										)
+									)
+									.frame(width: max(12, geo.size.width * viewModel.storeUpdateProgress), height: 8)
+									.animation(.easeOut(duration: 0.25), value: viewModel.storeUpdateProgress)
+							}
+						}
+						.frame(height: 8)
+					}
+					.padding(16)
+					.background(Color(white: 0.11))
+					.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+					.overlay(
+						RoundedRectangle(cornerRadius: 16, style: .continuous)
+							.stroke(Color.white.opacity(0.08), lineWidth: 0.8)
+					)
+					.padding(.horizontal, 28)
+					.transition(.move(edge: .bottom).combined(with: .opacity))
+				}
+
+				Spacer()
+
+				// زر "لاحقاً" يظهر فقط إذا لم يكن التحديث إجبارياً
+				if updateInfo.forceUpdate == false && !viewModel.isUpdatingStore {
+					Button {
+						viewModel.availableStoreUpdate = nil
+					} label: {
+						Text("تحديث لاحقاً")
+							.font(.subheadline)
+							.foregroundStyle(.gray)
+							.padding(.vertical, 8)
+					}
+				}
+			}
+			.padding(.bottom, 24)
+		}
+		.environment(\.layoutDirection, .rightToLeft)
 	}
 }
 
@@ -241,7 +459,15 @@ struct RoomSourcesAndLibraryView: View {
 	}
 }
 
-// MARK: - 1. نماذج البيانات وجلب الملف من GitHub
+// MARK: - 1. نماذج البيانات وجلب التطبيقات والتحديثات
+struct RoomStoreUpdateInfo: Codable, Equatable {
+	let version: String
+	let title: String?
+	let message: String?
+	let downloadURL: String
+	let forceUpdate: Bool?
+}
+
 struct RoomStoreApp: Identifiable, Codable, Hashable {
 	let id: String
 	let name: String
@@ -431,6 +657,13 @@ struct RoomStoreRepo: Codable {
 	let apps: [RoomStoreApp]
 }
 
+struct RoomAdminNotificationItem: Codable, Identifiable {
+	let id: String
+	let title: String
+	let body: String
+	let type: String?
+}
+
 // MARK: - أداة تحميل الـ IPA مع تتبع النسبة المئوية
 final class RoomIPADownloader: NSObject, URLSessionDownloadDelegate {
 	private var session: URLSession?
@@ -503,14 +736,19 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var ownedKeys: Set<String> = []
 	@Published var isLoading = false
 
-	// طابور التثبيت المتتابع (واحداً تلو الآخر)
 	@Published var activeApp: RoomStoreApp? = nil
 	@Published var queuedApps: [RoomStoreApp] = []
 	@Published var installStage: InstallStage = .idle
 	@Published var progressValue: Double = 0.0
 	@Published var errorMessage: String? = nil
 
-	// رابط الصفحة المحلية التي تلتقط itms-services في الخلفية بدون فتح Safari
+	// حالات تحديث متجر Room نفسه
+	@Published var availableStoreUpdate: RoomStoreUpdateInfo? = nil
+	@Published var isUpdatingStore: Bool = false
+	@Published var storeUpdateProgress: Double = 0.0
+	@Published var storeUpdateStageText: String = "جارِ تحميل التحديث..."
+	@Published var storeUpdateReadyToPrompt: Bool = false
+
 	@Published var silentWebEndpointURL: URL? = nil
 	@Published var silentWebTriggerID = UUID()
 
@@ -518,7 +756,9 @@ class RoomStoreViewModel: ObservableObject {
 	private var storedContext: NSManagedObjectContext? = nil
 
 	private var activeDownloader: RoomIPADownloader? = nil
+	private var storeUpdateDownloader: RoomIPADownloader? = nil
 	private var progressTimer: Timer? = nil
+	private var storeUpdateTimer: Timer? = nil
 	private var installMonitorTask: Task<Void, Never>? = nil
 	private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
@@ -526,7 +766,11 @@ class RoomStoreViewModel: ObservableObject {
 	private var activeServerInstaller: ServerInstaller? = nil
 
 	private let ownedStorageKey = "Room.ownedAppKeys"
+	private let knownVersionsKey = "Room.knownAppVersions"
+	private let seenAdminNotifsKey = "Room.seenAdminNotifIDs"
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
+	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
+	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"
 
 	init() {
 		if let saved = UserDefaults.standard.array(forKey: ownedStorageKey) as? [String] {
@@ -537,6 +781,223 @@ class RoomStoreViewModel: ObservableObject {
 	func configureEnvironment(certificate: CertificatePair?, context: NSManagedObjectContext) {
 		self.storedCertificate = certificate
 		self.storedContext = context
+	}
+
+	/// فحص وجود إصدار أحدث لمتجر Room نفسه من ملف update.json
+	func checkForStoreSelfUpdate() async {
+		guard let url = URL(string: "\(storeSelfUpdateURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let remoteInfo = try JSONDecoder().decode(RoomStoreUpdateInfo.self, from: data)
+			let installedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+
+			if !remoteInfo.downloadURL.isEmpty,
+			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
+				self.availableStoreUpdate = remoteInfo
+			} else if !isUpdatingStore {
+				self.availableStoreUpdate = nil
+			}
+		} catch {
+			// تجاهل صامت إذا لم يتم إنشاء update.json بعد
+		}
+	}
+
+	/// تحميل وتوقيع وتثبيت تحديث متجر Room عند الضغط على "حدّث الآن"
+	func startStoreSelfUpdate(
+		info: RoomStoreUpdateInfo,
+		certificate: CertificatePair?,
+		context: NSManagedObjectContext
+	) {
+		TabbarView.applyOptimalInstallDefaults()
+		let cert = certificate ?? storedCertificate
+		let options = OptionsManager.shared.options
+
+		guard cert != nil || options.signingOption != .default else {
+			errorMessage = "يرجى إضافة شهادة توقيع أولاً لإتمام تحديث المتجر."
+			return
+		}
+
+		guard let ipaURL = URL(string: info.downloadURL) else {
+			errorMessage = "رابط التحديث غير صالح."
+			return
+		}
+
+		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+		startBackgroundKeepAlive()
+		isUpdatingStore = true
+		storeUpdateReadyToPrompt = false
+		storeUpdateProgress = 0.02
+		storeUpdateStageText = "جارِ تحميل التحديث..."
+
+		let downloader = RoomIPADownloader(
+			onProgress: { [weak self] ratio in
+				guard let self else { return }
+				self.storeUpdateProgress = max(0.02, ratio * 0.55)
+				self.storeUpdateStageText = "جارِ تحميل التحديث..."
+			},
+			onCompletion: { [weak self] result in
+				guard let self else { return }
+				self.storeUpdateDownloader = nil
+				switch result {
+				case .failure(let error):
+					self.isUpdatingStore = false
+					self.storeUpdateProgress = 0.0
+					self.stopBackgroundKeepAlive()
+					self.errorMessage = "فشل تحميل التحديث: \(error.localizedDescription)"
+				case .success(let localIPAURL):
+					self.signAndInstallSelfUpdate(
+						localIPAURL: localIPAURL,
+						certificate: cert,
+						context: context
+					)
+				}
+			}
+		)
+
+		self.storeUpdateDownloader = downloader
+		downloader.start(url: ipaURL)
+	}
+
+	private func signAndInstallSelfUpdate(
+		localIPAURL: URL,
+		certificate: CertificatePair?,
+		context: NSManagedObjectContext
+	) {
+		storeUpdateStageText = "جارِ تجهيز وتوقيع التحديث..."
+		storeUpdateProgress = 0.58
+
+		storeUpdateTimer?.invalidate()
+		storeUpdateTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+			Task { @MainActor in
+				guard let self, self.isUpdatingStore, !self.storeUpdateReadyToPrompt else { return }
+				if self.storeUpdateProgress < 0.92 {
+					self.storeUpdateProgress = min(0.92, self.storeUpdateProgress + 0.01)
+				}
+			}
+		}
+
+		context.refreshAllObjects()
+		let impReq = Imported.fetchRequest()
+		impReq.sortDescriptors = [NSSortDescriptor(keyPath: \Imported.date, ascending: false)]
+		let initialImported = (try? context.fetch(impReq)) ?? []
+		let existingImportedUUIDs = Set(initialImported.compactMap(\.uuid))
+
+		let sigReq = Signed.fetchRequest()
+		sigReq.sortDescriptors = [NSSortDescriptor(keyPath: \Signed.date, ascending: false)]
+		let initialSigned = (try? context.fetch(sigReq)) ?? []
+		let existingSignedUUIDs = Set(initialSigned.compactMap(\.uuid))
+
+		let importID = "RoomSelfUpdate_\(UUID().uuidString)"
+		let dl = DownloadManager.shared.startArchive(from: localIPAURL, id: importID)
+		do {
+			try DownloadManager.shared.handlePachageFile(url: localIPAURL, dl: dl)
+		} catch {
+			storeUpdateTimer?.invalidate()
+			isUpdatingStore = false
+			stopBackgroundKeepAlive()
+			errorMessage = "تعذر قراءة ملف التحديث: \(error.localizedDescription)"
+			return
+		}
+
+		Task {
+			var targetImported: Imported? = nil
+			for _ in 0..<300 {
+				context.refreshAllObjects()
+				let currentImported = (try? context.fetch(impReq)) ?? []
+				if let found = currentImported.first(where: { !existingImportedUUIDs.contains($0.uuid ?? "") }) {
+					targetImported = found
+					break
+				}
+				try? await Task.sleep(nanoseconds: 200_000_000)
+			}
+
+			try? FileManager.default.removeItem(at: localIPAURL)
+
+			guard let importedApp = targetImported else {
+				self.storeUpdateTimer?.invalidate()
+				self.isUpdatingStore = false
+				self.stopBackgroundKeepAlive()
+				self.errorMessage = "تعذر تجهيز حزمة التحديث، حاول مرة أخرى."
+				return
+			}
+
+			let options = OptionsManager.shared.options
+			FR.signPackageFile(
+				importedApp,
+				using: options,
+				icon: nil,
+				certificate: certificate
+			) { [weak self] signError in
+				DispatchQueue.main.async {
+					guard let self else { return }
+
+					if let signError {
+						self.storeUpdateTimer?.invalidate()
+						self.isUpdatingStore = false
+						self.stopBackgroundKeepAlive()
+						self.errorMessage = "فشل توقيع التحديث: \(signError.localizedDescription)"
+						return
+					}
+
+					if !importedApp.isSigned {
+						Storage.shared.deleteApp(for: importedApp)
+					}
+
+					Task {
+						var newestSigned: Signed? = nil
+						for _ in 0..<60 {
+							context.refreshAllObjects()
+							let currentSigned = (try? context.fetch(sigReq)) ?? []
+							if let found = currentSigned.first(where: { !existingSignedUUIDs.contains($0.uuid ?? "") }) {
+								newestSigned = found
+								break
+							}
+							try? await Task.sleep(nanoseconds: 200_000_000)
+						}
+
+						guard let signedApp = newestSigned ?? ((try? context.fetch(sigReq))?.first) else {
+							self.storeUpdateTimer?.invalidate()
+							self.isUpdatingStore = false
+							self.stopBackgroundKeepAlive()
+							self.errorMessage = "تعذر إكمال التحديث، حاول مرة أخرى."
+							return
+						}
+
+						do {
+							TabbarView.applyOptimalInstallDefaults()
+							let statusVM = InstallerStatusViewModel(isIdevice: false)
+							let server = try ServerInstaller(app: signedApp, viewModel: statusVM)
+							self.activeStatusVM = statusVM
+							self.activeServerInstaller = server
+
+							let handler = ArchiveHandler(app: signedApp, viewModel: statusVM)
+							try await handler.move()
+							let packageUrl = try await handler.archive()
+
+							server.packageUrl = packageUrl
+							statusVM.status = .ready
+							try? await Task.sleep(nanoseconds: 150_000_000)
+
+							self.storeUpdateTimer?.invalidate()
+							self.storeUpdateProgress = 1.0
+							self.storeUpdateStageText = "اضغط تثبيت في النافذة المنبثقة..."
+							self.storeUpdateReadyToPrompt = true
+							UINotificationFeedbackGenerator().notificationOccurred(.success)
+
+							self.silentWebEndpointURL = server.pageEndpoint
+							self.silentWebTriggerID = UUID()
+						} catch {
+							self.storeUpdateTimer?.invalidate()
+							self.isUpdatingStore = false
+							self.stopBackgroundKeepAlive()
+							self.errorMessage = "تعذر تشغيل التثبيت: \(error.localizedDescription)"
+						}
+					}
+				}
+			}
+		}
 	}
 
 	var todayFeatured: [RoomStoreApp] {
@@ -601,12 +1062,14 @@ class RoomStoreViewModel: ObservableObject {
 		if allApps.isEmpty {
 			allApps = Self.featuredStarterApps
 		}
-		guard let url = URL(string: defaultRepoURL) else { return }
+		guard let url = URL(string: "\(defaultRepoURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 		isLoading = true
 		defer { isLoading = false }
 
 		do {
-			let (data, _) = try await URLSession.shared.data(from: url)
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
 			let repo = try JSONDecoder().decode(RoomStoreRepo.self, from: data)
 			var seenBundles = Set<String>()
 			var uniqueApps: [RoomStoreApp] = []
@@ -626,10 +1089,95 @@ class RoomStoreViewModel: ObservableObject {
 			}
 			if !uniqueApps.isEmpty {
 				self.allApps = uniqueApps
+				self.checkForAppUpdatesAndNewApps(uniqueApps)
 			}
 		} catch {
 			print("Room Repo Error: \(error)")
 		}
+	}
+
+	private func checkForAppUpdatesAndNewApps(_ fetchedApps: [RoomStoreApp]) {
+		let defaults = UserDefaults.standard
+		let notifEnabled = defaults.bool(forKey: "Room.notifEnabled")
+		let notifyNew = defaults.object(forKey: "Room.notifNewApp") == nil ? true : defaults.bool(forKey: "Room.notifNewApp")
+		let notifyUpdate = defaults.object(forKey: "Room.notifUpdateApp") == nil ? true : defaults.bool(forKey: "Room.notifUpdateApp")
+
+		var currentMap: [String: String] = [:]
+		for app in fetchedApps {
+			currentMap[app.safeBundleId] = app.version
+		}
+
+		guard let previousMap = defaults.dictionary(forKey: knownVersionsKey) as? [String: String] else {
+			defaults.set(currentMap, forKey: knownVersionsKey)
+			return
+		}
+
+		if notifEnabled {
+			for app in fetchedApps {
+				let key = app.safeBundleId
+				if let oldVersion = previousMap[key] {
+					if oldVersion != app.version && notifyUpdate {
+						sendLocalNotification(
+							id: "update_\(key)_\(app.version)",
+							title: "تحديث جديد متوفر 🔄",
+							body: "تم تحديث \(app.name) إلى الإصدار \(app.version) — متاح الآن في متجر Room."
+						)
+					}
+				} else if notifyNew {
+					sendLocalNotification(
+						id: "new_\(key)_\(app.version)",
+						title: "تطبيق جديد في متجر Room 🆕",
+						body: "تمت إضافة \(app.name) (الإصدار \(app.version)) — اضغط للتثبيت الآن."
+					)
+				}
+			}
+		}
+
+		defaults.set(currentMap, forKey: knownVersionsKey)
+	}
+
+	func fetchAdminPanelNotifications() async {
+		let defaults = UserDefaults.standard
+		guard defaults.bool(forKey: "Room.notifEnabled") else { return }
+		let notifyNews = defaults.object(forKey: "Room.notifNews") == nil ? true : defaults.bool(forKey: "Room.notifNews")
+		guard notifyNews else { return }
+
+		guard let url = URL(string: "\(adminNotificationsURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let items = try JSONDecoder().decode([RoomAdminNotificationItem].self, from: data)
+			var seenIDs = Set(defaults.stringArray(forKey: seenAdminNotifsKey) ?? [])
+			var updated = false
+
+			for item in items where !seenIDs.contains(item.id) {
+				seenIDs.insert(item.id)
+				updated = true
+				sendLocalNotification(
+					id: "admin_\(item.id)",
+					title: item.title,
+					body: item.body
+				)
+			}
+
+			if updated {
+				defaults.set(Array(seenIDs), forKey: seenAdminNotifsKey)
+			}
+		} catch {
+		}
+	}
+
+	private func sendLocalNotification(id: String, title: String, body: String) {
+		let content = UNMutableNotificationContent()
+		content.title = title
+		content.body = body
+		content.sound = .default
+
+		let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+		let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+		UNUserNotificationCenter.current().add(request)
 	}
 
 	func toggleFavorite(_ app: RoomStoreApp) {
@@ -721,7 +1269,6 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	/// إضافة تطبيق للطابور أو بدء تثبيته فوراً (من الخارج أو من الداخل) مع إعادة العداد من 0%
 	func enqueueOrStartInstall(
 		app: RoomStoreApp,
 		certificate: CertificatePair? = nil,
@@ -746,7 +1293,6 @@ class RoomStoreViewModel: ObservableObject {
 
 		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
-		// إذا كان هناك تطبيق نشط حالياً
 		if installStage != .idle && installStage != .installed {
 			if activeApp?.id == app.id {
 				if installStage == .installing {
@@ -760,7 +1306,6 @@ class RoomStoreViewModel: ObservableObject {
 			return
 		}
 
-		// إذا كان التطبيق السابق في حالة "تم التثبيت" ننظفها ونبدأ الجديد من 0% فوراً
 		installMonitorTask?.cancel()
 		installMonitorTask = nil
 		beginExecution(for: app, certificate: cert, context: ctx)
@@ -781,7 +1326,6 @@ class RoomStoreViewModel: ObservableObject {
 		let downloader = RoomIPADownloader(
 			onProgress: { [weak self] dlRatio in
 				guard let self, self.installStage == .downloading else { return }
-				// من 0% إلى 55%
 				self.progressValue = dlRatio * 0.55
 			},
 			onCompletion: { [weak self] result in
@@ -937,13 +1481,11 @@ class RoomStoreViewModel: ObservableObject {
 			self.markAsOwned(storeApp)
 			UINotificationFeedbackGenerator().notificationOccurred(.success)
 
-			// إطلاق نافذة التثبيت الوسطية داخل التطبيق تلقائياً
 			self.silentWebEndpointURL = server.pageEndpoint
 			self.silentWebTriggerID = UUID()
 
 			let targetBundleID = signedApp.identifier ?? storeApp.safeBundleId
 
-			// مراقبة تقدم التثبيت على الشاشة الرئيسية وتحويل الحالة إلى "تم التثبيت ✓" تلقائياً
 			self.installMonitorTask?.cancel()
 			self.installMonitorTask = Task { [weak self] in
 				var hasStartedSystemInstall = false
@@ -956,7 +1498,6 @@ class RoomStoreViewModel: ObservableObject {
 						hasStartedSystemInstall = true
 					}
 
-					// اكتمل التثبيت على الشاشة الرئيسية
 					if hasStartedSystemInstall && rawProgress == 0 {
 						self.installStage = .installed
 						try? await Task.sleep(nanoseconds: 2_200_000_000)
@@ -964,7 +1505,6 @@ class RoomStoreViewModel: ObservableObject {
 						return
 					}
 
-					// بعد 14 ثانية من تأكيد التثبيت، حدّث الحالة إلى "تم التثبيت ✓" وانتقل للتالي في الطابور
 					elapsedTicks += 1
 					if !hasStartedSystemInstall && elapsedTicks >= 28 {
 						self.installStage = .installed
@@ -1032,7 +1572,6 @@ struct RoomTodayView: View {
 	var body: some View {
 		ScrollView(showsIndicators: false) {
 			VStack(alignment: .leading, spacing: 22) {
-				// الهيدر العلوي مثل App Store (التاريخ + كلمة اليوم + زر الإعدادات)
 				HStack(alignment: .bottom) {
 					VStack(alignment: .leading, spacing: 2) {
 						Text(Self.arabicTodayDate)
@@ -1062,7 +1601,6 @@ struct RoomTodayView: View {
 				}
 				.padding(.horizontal, 16)
 
-				// بطاقات اليوم العمودية بنفس تصميم الفيديو
 				VStack(spacing: 20) {
 					ForEach(viewModel.todayFeatured) { app in
 						TodayVisualCard(
@@ -1149,7 +1687,6 @@ struct TodayVisualCard: View {
 
 	var body: some View {
 		ZStack(alignment: .bottom) {
-			// خلفية البطاقة الكاملة
 			if app.hasDistinctBanner, let banner = app.bannerURL {
 				AsyncImage(url: URL(string: banner)) { phase in
 					switch phase {
@@ -1197,7 +1734,6 @@ struct TodayVisualCard: View {
 				.frame(height: 430)
 			}
 
-			// تدرج داكن ناعم بالأسفل لوضوح النصوص وزر التثبيت
 			LinearGradient(
 				stops: [
 					.init(color: .black.opacity(0.08), location: 0.0),
@@ -1211,7 +1747,6 @@ struct TodayVisualCard: View {
 			)
 
 			VStack(alignment: .leading, spacing: 14) {
-				// شارة "متوفر الآن" بأعلى اليمين
 				HStack {
 					Text("متوفر الآن")
 						.font(.caption2.bold())
@@ -1230,7 +1765,6 @@ struct TodayVisualCard: View {
 
 				Spacer()
 
-				// العنوان العريض والوصف
 				VStack(alignment: .leading, spacing: 6) {
 					Text(app.featuredTitle ?? app.subtitle)
 						.font(.system(size: 20, weight: .heavy))
@@ -1244,7 +1778,6 @@ struct TodayVisualCard: View {
 						.lineLimit(1)
 				}
 
-				// شريط التطبيق السفلي (أيقونة + اسم + زر تثبيت)
 				HStack(spacing: 12) {
 					RoomAppIconView(urlString: app.iconURL, size: 46, radius: 11)
 						.overlay(
@@ -1824,7 +2357,7 @@ struct RoomSearchView: View {
 	}
 }
 
-// MARK: - 6. صفحة تفاصيل التطبيق + التوقيع الصامت والتثبيت الفوري + معاينة الصور والشرح
+// MARK: - 6. صفحة تفاصيل التطبيق + معاينة الصور والشرح
 struct RoomAppDetailView: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
@@ -1948,7 +2481,6 @@ struct RoomAppDetailView: View {
 						.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
 						if selectedTab == 0 {
-							// معاينة صور التطبيق (لقطات الشاشة)
 							if !app.screenshotURLs.isEmpty {
 								VStack(alignment: .leading, spacing: 10) {
 									Text("معاينة التطبيق")
@@ -1990,7 +2522,6 @@ struct RoomAppDetailView: View {
 								}
 							}
 
-							// شرح التطبيق ومميزاته
 							VStack(alignment: .leading, spacing: 8) {
 								Text("عن التطبيق")
 									.font(.title3.bold())
@@ -2340,7 +2871,7 @@ struct RoomAppDetailView: View {
 	}
 }
 
-// MARK: - 7. طابور التثبيت (Install Queue Sheet) + الشريط العائم
+// MARK: - 7. طابور التثبيت + الشريط العائم
 struct RoomInstallQueueSheet: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@Environment(\.dismiss) private var dismiss
