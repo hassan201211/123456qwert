@@ -18,6 +18,8 @@ struct FeatherApp: App {
     @StateObject var downloadManager = DownloadManager.shared
     let storage = Storage.shared
     
+    private let defaultRoomColor = "#00C896"
+    
     var body: some Scene {
         WindowGroup {
             VStack {
@@ -30,6 +32,7 @@ struct FeatherApp: App {
                     .onOpenURL(perform: _handleURL)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
+            .tint(Color(hex: UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? defaultRoomColor))
             .animation(.smooth, value: downloadManager.manualDownloads.description)
             .onReceive(NotificationCenter.default.publisher(for: .heartbeatInvalidHost)) { _ in
                 DispatchQueue.main.async {
@@ -44,7 +47,8 @@ struct FeatherApp: App {
                     UIApplication.topViewController()?.view.window?.overrideUserInterfaceStyle = style
                 }
                 
-                UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color(hex: UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? "#848ef9"))
+                let activeHex = UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? defaultRoomColor
+                UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color(hex: activeHex))
             }
         }
     }
