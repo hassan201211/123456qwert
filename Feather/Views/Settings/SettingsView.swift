@@ -7,10 +7,136 @@
 
 import SwiftUI
 import CoreData
+import UserNotifications
 import NimbleViews
 import UIKit
 import Darwin
 import IDeviceSwift
+
+// MARK: - نموذج قراءة بيانات الشهادة والـ UDID الحقيقي من ملف .mobileprovision
+struct RoomProvisionInfo {
+	let certName: String
+	let teamName: String
+	let creationDate: Date?
+	let expirationDate: Date?
+	let udid: String?
+
+	static func loadActive(from certificates: FetchedResults<CertificatePair>, selectedIndex: Int) -> RoomProvisionInfo? {
+		let fm = FileManager.default
+		let certsDir = fm.certificates
+
+		var targetFolder: URL? = nil
+		if selectedIndex >= 0 && selectedIndex < certificates.count {
+			let cert = certificates[selectedIndex]
+			if let uuid = cert.value(forKey: "uuid") as? String, !uuid.isEmpty {
+				let candidate = certsDir.appendingPathComponent(uuid)
+				if fm.fileExists(atPath: candidate.path) {
+					targetFolder = candidate
+				}
+			}
+		}
+
+		var provisionURL: URL? = nil
+		if let folder = targetFolder,
+		   let files = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+			provisionURL = files.first(where: { $0.pathExtension.lowercased() == "mobileprovision" })
+		}
+
+		if provisionURL == nil,
+		   let enumerator = fm.enumerator(at: certsDir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) {
+			var foundFiles: [URL] = []
+			for case let fileURL as URL in enumerator where fileURL.pathExtension.lowercased() == "mobileprovision" {
+				foundFiles.append(fileURL)
+			}
+			provisionURL = foundFiles.first
+		}
+
+		guard let fileURL = provisionURL, let rawData = try? Data(contentsOf: fileURL) else {
+			return nil
+		}
+
+		guard let startRange = rawData.range(of: Data("<?xml".utf8)),
+			  let endRange = rawData.range(of: Data("</plist>".utf8), in: startRange.lowerBound..<rawData.endIndex) else {
+			return nil
+		}
+
+		let plistData = rawData.subdata(in: startRange.lowerBound..<endRange.upperBound)
+		guard let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any] else {
+			return nil
+		}
+
+		let name = (plist["Name"] as? String) ?? (plist["TeamName"] as? String) ?? "شهادة Room"
+		let team = (plist["TeamName"] as? String) ?? name
+		let created = plist["CreationDate"] as? Date
+		let expires = plist["ExpirationDate"] as? Date
+		let devices = plist["ProvisionedDevices"] as? [String]
+		let extractedUDID = devices?.count == 1 ? devices?.first : devices?.first
+
+		return RoomProvisionInfo(
+			certName: name,
+			teamName: team,
+			creationDate: created,
+			expirationDate: expires,
+			udid: extractedUDID
+		)
+	}
+
+	static var exactDeviceModelName: String {
+		#if targetEnvironment(simulator)
+		if let simModel = ProcessInfo().environment["SIMULATOR_MODEL_IDENTIFIER"] {
+			return mapModelIdentifier(simModel)
+		}
+		#endif
+		var systemInfo = utsname()
+		uname(&systemInfo)
+		let machineMirror = Mirror(reflecting: systemInfo.machine)
+		let identifier = machineMirror.children.reduce("") { id, element in
+			guard let value = element.value as? Int8, value != 0 else { return id }
+			return id + String(UnicodeScalar(UInt8(value)))
+		}
+		return mapModelIdentifier(identifier)
+	}
+
+	private static func mapModelIdentifier(_ id: String) -> String {
+		let map: [String: String] = [
+			"iPhone12,1": "iPhone 11",
+			"iPhone12,3": "iPhone 11 Pro",
+			"iPhone12,5": "iPhone 11 Pro Max",
+			"iPhone12,8": "iPhone SE (2nd Gen)",
+			"iPhone13,1": "iPhone 12 mini",
+			"iPhone13,2": "iPhone 12",
+			"iPhone13,3": "iPhone 12 Pro",
+			"iPhone13,4": "iPhone 12 Pro Max",
+			"iPhone14,4": "iPhone 13 mini",
+			"iPhone14,5": "iPhone 13",
+			"iPhone14,2": "iPhone 13 Pro",
+			"iPhone14,3": "iPhone 13 Pro Max",
+			"iPhone14,6": "iPhone SE (3rd Gen)",
+			"iPhone14,7": "iPhone 14",
+			"iPhone14,8": "iPhone 14 Plus",
+			"iPhone15,2": "iPhone 14 Pro",
+			"iPhone15,3": "iPhone 14 Pro Max",
+			"iPhone15,4": "iPhone 15",
+			"iPhone15,5": "iPhone 15 Plus",
+			"iPhone16,1": "iPhone 15 Pro",
+			"iPhone16,2": "iPhone 15 Pro Max",
+			"iPhone17,3": "iPhone 16",
+			"iPhone17,4": "iPhone 16 Plus",
+			"iPhone17,1": "iPhone 16 Pro",
+			"iPhone17,2": "iPhone 16 Pro Max",
+			"iPhone17,5": "iPhone 16e",
+			"iPhone18,3": "iPhone 17",
+			"iPhone18,4": "iPhone 17 Air",
+			"iPhone18,1": "iPhone 17 Pro",
+			"iPhone18,2": "iPhone 17 Pro Max"
+		]
+		if let exact = map[id] {
+			return exact
+		}
+		let fallback = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+		return fallback.isEmpty ? UIDevice.current.model : fallback
+	}
+}
 
 // MARK: - Main Settings View
 struct SettingsView: View {
@@ -43,10 +169,13 @@ struct SettingsView: View {
 
 				ScrollView(showsIndicators: false) {
 					VStack(spacing: 18) {
-						// القائمة الرئيسية (الحساب، الشهادات، الإشعارات، المظهر، الترجمة، وحسابات التواصل)
 						VStack(spacing: 0) {
 							NavigationLink {
-								RoomAccountDetailView(certificate: selectedCertificate)
+								RoomAccountDetailView(
+									certificate: selectedCertificate,
+									certificates: _certificates,
+									selectedIndex: _storedSelectedCert
+								)
 							} label: {
 								RoomSettingsNavRow(title: "الحساب", systemIcon: "person.crop.circle")
 							}
@@ -90,11 +219,10 @@ struct SettingsView: View {
 
 							RoomSettingsDivider()
 
-							// حسابات التواصل الخاصة بك
 							Button {
 								UIApplication.shared.open(instagramURL)
 							} label: {
-								RoomSettingsSocialRow(title: "انستغرام", subtitle: "@doom_rom", kind: .instagram)
+								RoomSettingsSocialRow(title: "انستغرام", kind: .instagram)
 							}
 							.buttonStyle(.plain)
 
@@ -103,7 +231,7 @@ struct SettingsView: View {
 							Button {
 								UIApplication.shared.open(tiktokURL)
 							} label: {
-								RoomSettingsSocialRow(title: "تيك توك", subtitle: "@doom_rom", kind: .tiktok)
+								RoomSettingsSocialRow(title: "تيك توك", kind: .tiktok)
 							}
 							.buttonStyle(.plain)
 
@@ -112,7 +240,7 @@ struct SettingsView: View {
 							Button {
 								UIApplication.shared.open(telegramURL)
 							} label: {
-								RoomSettingsSocialRow(title: "تيليجرام", subtitle: "@doom_plass", kind: .telegram)
+								RoomSettingsSocialRow(title: "تيليجرام", kind: .telegram)
 							}
 							.buttonStyle(.plain)
 
@@ -121,16 +249,15 @@ struct SettingsView: View {
 							Button {
 								UIApplication.shared.open(whatsappURL)
 							} label: {
-								RoomSettingsSocialRow(title: "واتساب", subtitle: "+964 787 471 7754", kind: .whatsapp)
+								RoomSettingsSocialRow(title: "واتساب", kind: .whatsapp)
 							}
 							.buttonStyle(.plain)
 						}
 						.background(Color(white: 0.11))
 						.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-						// بطاقة نوع التثبيت (تثبيت من السيرفر / تنزيل من الجهاز)
 						HStack(spacing: 12) {
-							Image(systemName: "desktopcomputer")
+							Image(systemName: _serverMethod == 1 ? "desktopcomputer" : "iphone")
 								.font(.system(size: 18, weight: .medium))
 								.foregroundStyle(Color.accentColor)
 								.frame(width: 26)
@@ -146,10 +273,10 @@ struct SettingsView: View {
 									_serverMethod = 1
 									UserDefaults.standard.set(1, forKey: "Feather.serverMethod")
 								} label: {
-									if _serverMethod == 1 {
-										Label("تثبيت من السيرفر", systemImage: "checkmark")
-									} else {
+									Label {
 										Text("تثبيت من السيرفر")
+									} icon: {
+										Image(systemName: _serverMethod == 1 ? "checkmark" : "desktopcomputer")
 									}
 								}
 
@@ -157,10 +284,10 @@ struct SettingsView: View {
 									_serverMethod = 0
 									UserDefaults.standard.set(0, forKey: "Feather.serverMethod")
 								} label: {
-									if _serverMethod == 0 {
-										Label("تنزيل من الجهاز", systemImage: "checkmark")
-									} else {
+									Label {
 										Text("تنزيل من الجهاز")
+									} icon: {
+										Image(systemName: _serverMethod == 0 ? "checkmark" : "iphone")
 									}
 								}
 							} label: {
@@ -180,7 +307,6 @@ struct SettingsView: View {
 						.background(Color(white: 0.11))
 						.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-						// بطاقة إعادة التعيين
 						VStack(alignment: .leading, spacing: 8) {
 							NavigationLink {
 								ResetView()
@@ -226,40 +352,60 @@ struct SettingsView: View {
 	}
 }
 
-// MARK: - Sub-Page 1: الحساب (Account & Subscription)
+// MARK: - Sub-Page 1: الحساب (بيانات الجهاز والاشتراك الحقيقية لكل مستخدم)
 private struct RoomAccountDetailView: View {
 	let certificate: CertificatePair?
+	let certificates: FetchedResults<CertificatePair>
+	let selectedIndex: Int
+
 	@Environment(\.dismiss) private var dismiss
 	@State private var copiedUDID = false
 	@State private var isChecking = false
+	@State private var provisionInfo: RoomProvisionInfo? = nil
+	@State private var serverCheckMessage: String? = nil
+
+	private var isSubscriptionActive: Bool {
+		guard certificate != nil || provisionInfo != nil else { return false }
+		if let exp = provisionInfo?.expirationDate {
+			return exp > Date()
+		}
+		return true
+	}
 
 	private var deviceIdentifier: String {
+		if let provUDID = provisionInfo?.udid, !provUDID.isEmpty {
+			return provUDID
+		}
 		if let stored = UserDefaults.standard.string(forKey: "Feather.udid"), !stored.isEmpty {
 			return stored
 		}
-		return UIDevice.current.identifierForVendor?.uuidString ?? "00008120-00064942198201E"
+		return UIDevice.current.identifierForVendor?.uuidString ?? "غير متوفر"
 	}
 
 	private var certDisplayName: String {
-		guard let cert = certificate else { return "لا توجد شهادة" }
-		let mirror = Mirror(reflecting: cert)
-		for child in mirror.children {
-			if (child.label == "nickname" || child.label == "name"),
-			   let val = child.value as? String, !val.isEmpty {
-				return val
-			}
+		if let name = provisionInfo?.certName, !name.isEmpty {
+			return name
 		}
-		return "شهادة توقيع Room"
+		if let cert = certificate,
+		   let nick = cert.value(forKey: "nickname") as? String, !nick.isEmpty {
+			return nick
+		}
+		return certificate != nil ? "شهادة Room المفعلة" : "لا توجد شهادة"
 	}
 
 	private var registrationDateText: String {
-		guard let date = certificate?.date else { return "—" }
+		guard let date = provisionInfo?.creationDate ?? certificate?.date else { return "—" }
 		let f = DateFormatter()
 		f.dateFormat = "yyyy-MM-dd"
 		return f.string(from: date)
 	}
 
 	private var expirationDateText: String {
+		if let expDate = provisionInfo?.expirationDate {
+			let f = DateFormatter()
+			f.dateFormat = "yyyy-MM-dd"
+			return f.string(from: expDate)
+		}
 		guard let regDate = certificate?.date else { return "—" }
 		let expDate = Calendar.current.date(byAdding: .year, value: 1, to: regDate) ?? regDate
 		let f = DateFormatter()
@@ -268,9 +414,16 @@ private struct RoomAccountDetailView: View {
 	}
 
 	private var remainingDays: Int {
-		guard let regDate = certificate?.date else { return 0 }
-		let expDate = Calendar.current.date(byAdding: .year, value: 1, to: regDate) ?? regDate
-		let days = Calendar.current.dateComponents([.day], from: Date(), to: expDate).day ?? 0
+		let targetExp: Date?
+		if let expDate = provisionInfo?.expirationDate {
+			targetExp = expDate
+		} else if let regDate = certificate?.date {
+			targetExp = Calendar.current.date(byAdding: .year, value: 1, to: regDate)
+		} else {
+			targetExp = nil
+		}
+		guard let exp = targetExp else { return 0 }
+		let days = Calendar.current.dateComponents([.day], from: Date(), to: exp).day ?? 0
 		return max(0, days)
 	}
 
@@ -280,7 +433,6 @@ private struct RoomAccountDetailView: View {
 
 			ScrollView(showsIndicators: false) {
 				VStack(spacing: 20) {
-					// رأس الصفحة (الأيقونة + اسم الجهاز + شارة التفعيل)
 					VStack(spacing: 10) {
 						Circle()
 							.fill(Color.accentColor.opacity(0.18))
@@ -291,25 +443,24 @@ private struct RoomAccountDetailView: View {
 									.foregroundStyle(Color.accentColor)
 							)
 
-						Text(UIDevice.current.name)
+						Text(RoomProvisionInfo.exactDeviceModelName)
 							.font(.title2.bold())
 							.foregroundStyle(.white)
 
 						HStack(spacing: 6) {
-							Image(systemName: certificate != nil ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+							Image(systemName: isSubscriptionActive ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
 								.font(.caption.bold())
-							Text(certificate != nil ? "تم تفعيل الاشتراك" : "يرجى إضافة شهادة")
+							Text(isSubscriptionActive ? "تم تفعيل الاشتراك" : "يرجى إضافة شهادة")
 								.font(.caption.bold())
 						}
-						.foregroundStyle(certificate != nil ? Color.green : Color.orange)
+						.foregroundStyle(isSubscriptionActive ? Color.green : Color.orange)
 						.padding(.horizontal, 14)
 						.padding(.vertical, 6)
-						.background((certificate != nil ? Color.green : Color.orange).opacity(0.16))
+						.background((isSubscriptionActive ? Color.green : Color.orange).opacity(0.16))
 						.clipShape(Capsule())
 					}
 					.padding(.top, 8)
 
-					// قسم معلومات الجهاز
 					VStack(alignment: .leading, spacing: 8) {
 						Text("معلومات الجهاز")
 							.font(.caption.bold())
@@ -368,7 +519,6 @@ private struct RoomAccountDetailView: View {
 						.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 					}
 
-					// قسم الاشتراك والشهادة
 					VStack(alignment: .leading, spacing: 8) {
 						Text("الاشتراك والشهادة")
 							.font(.caption.bold())
@@ -381,12 +531,12 @@ private struct RoomAccountDetailView: View {
 									.foregroundStyle(.white)
 								Spacer()
 								HStack(spacing: 5) {
-									Image(systemName: certificate != nil ? "checkmark.circle.fill" : "xmark.circle.fill")
+									Image(systemName: isSubscriptionActive ? "checkmark.circle.fill" : "xmark.circle.fill")
 										.font(.caption)
-									Text(certificate != nil ? "نشط ومفعل" : "غير مفعل")
+									Text(isSubscriptionActive ? "نشط ومفعل" : "غير مفعل")
 										.font(.subheadline.bold())
 								}
-								.foregroundStyle(certificate != nil ? .green : .red)
+								.foregroundStyle(isSubscriptionActive ? .green : .red)
 							}
 							.padding(.horizontal, 16)
 							.padding(.vertical, 14)
@@ -413,6 +563,7 @@ private struct RoomAccountDetailView: View {
 								Text(certDisplayName)
 									.font(.subheadline)
 									.foregroundStyle(.gray)
+									.lineLimit(1)
 							}
 							.padding(.horizontal, 16)
 							.padding(.vertical, 14)
@@ -436,9 +587,9 @@ private struct RoomAccountDetailView: View {
 								Text("المدة المتبقية")
 									.foregroundStyle(.white)
 								Spacer()
-								Text(certificate != nil ? "متبقي \(remainingDays) يوم" : "—")
+								Text(isSubscriptionActive ? "متبقي \(remainingDays) يوم" : "—")
 									.font(.subheadline.bold())
-									.foregroundStyle(certificate != nil ? .green : .gray)
+									.foregroundStyle(isSubscriptionActive ? .green : .gray)
 							}
 							.padding(.horizontal, 16)
 							.padding(.vertical, 14)
@@ -447,13 +598,8 @@ private struct RoomAccountDetailView: View {
 						.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 					}
 
-					// زر التحقق من الاشتراك
 					Button {
-						withAnimation { isChecking = true }
-						UIImpactFeedbackGenerator(style: .light).impactOccurred()
-						DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-							withAnimation { isChecking = false }
-						}
+						verifySubscriptionNow()
 					} label: {
 						HStack(spacing: 8) {
 							if isChecking {
@@ -479,6 +625,17 @@ private struct RoomAccountDetailView: View {
 		.navigationTitle("الحساب")
 		.navigationBarTitleDisplayMode(.inline)
 		.navigationBarBackButtonHidden(true)
+		.onAppear {
+			provisionInfo = RoomProvisionInfo.loadActive(from: certificates, selectedIndex: selectedIndex)
+		}
+		.alert("حالة الاشتراك", isPresented: Binding(
+			get: { serverCheckMessage != nil },
+			set: { if !$0 { serverCheckMessage = nil } }
+		)) {
+			Button("حسناً", role: .cancel) { serverCheckMessage = nil }
+		} message: {
+			Text(serverCheckMessage ?? "")
+		}
 		.toolbar {
 			ToolbarItem(placement: .topBarLeading) {
 				Button {
@@ -497,15 +654,34 @@ private struct RoomAccountDetailView: View {
 		}
 		.environment(\.layoutDirection, .rightToLeft)
 	}
+
+	private func verifySubscriptionNow() {
+		withAnimation { isChecking = true }
+		UIImpactFeedbackGenerator(style: .light).impactOccurred()
+		provisionInfo = RoomProvisionInfo.loadActive(from: certificates, selectedIndex: selectedIndex)
+
+		Task {
+			try? await Task.sleep(nanoseconds: 600_000_000)
+			await MainActor.run {
+				withAnimation { isChecking = false }
+				if isSubscriptionActive {
+					serverCheckMessage = "اشتراكك نشط ومفعل على جهاز \(RoomProvisionInfo.exactDeviceModelName) (متبقي \(remainingDays) يوم)."
+				} else {
+					serverCheckMessage = "لا توجد شهادة نشطة حالياً، يرجى تثبيت ملف الاشتراك من موقع dr-doom.co.uk."
+				}
+			}
+		}
+	}
 }
 
 // MARK: - Sub-Page 2: الإشعارات (Notifications)
 private struct RoomNotificationsSettingsView: View {
 	@Environment(\.dismiss) private var dismiss
-	@AppStorage("Room.notifEnabled") private var notifEnabled: Bool = true
+	@AppStorage("Room.notifEnabled") private var notifEnabled: Bool = false
 	@AppStorage("Room.notifNewApp") private var notifNewApp: Bool = true
 	@AppStorage("Room.notifUpdateApp") private var notifUpdateApp: Bool = true
 	@AppStorage("Room.notifNews") private var notifNews: Bool = true
+	@State private var systemStatusText: String = "اضغط لتفعيل إشعارات النظام"
 
 	var body: some View {
 		ZStack {
@@ -521,18 +697,18 @@ private struct RoomNotificationsSettingsView: View {
 					VStack(spacing: 0) {
 						HStack(spacing: 12) {
 							RoundedRectangle(cornerRadius: 10, style: .continuous)
-								.fill(Color.green.opacity(0.2))
+								.fill((notifEnabled ? Color.green : Color.orange).opacity(0.2))
 								.frame(width: 38, height: 38)
 								.overlay(
-									Image(systemName: "bell.badge.fill")
-										.foregroundStyle(.green)
+									Image(systemName: notifEnabled ? "bell.badge.fill" : "bell.slash.fill")
+										.foregroundStyle(notifEnabled ? .green : .orange)
 								)
 
 							VStack(alignment: .leading, spacing: 2) {
-								Text(notifEnabled ? "الإشعارات مفعلة" : "الإشعارات متوقفة")
+								Text(notifEnabled ? "الإشعارات مفعلة" : "الإشعارات غير مفعلة")
 									.font(.subheadline.bold())
 									.foregroundStyle(.white)
-								Text("ستستقبل إشعارات متجر Room فورياً")
+								Text(systemStatusText)
 									.font(.caption)
 									.foregroundStyle(.gray)
 							}
@@ -544,7 +720,17 @@ private struct RoomNotificationsSettingsView: View {
 
 						RoomSettingsDivider()
 
-						Toggle(isOn: $notifEnabled) {
+						Toggle(isOn: Binding(
+							get: { notifEnabled },
+							set: { newValue in
+								if newValue {
+									requestSystemNotificationPermission()
+								} else {
+									notifEnabled = false
+									systemStatusText = "تم إيقاف الإشعارات"
+								}
+							}
+						)) {
 							HStack(spacing: 12) {
 								Image(systemName: "bell.fill")
 									.foregroundStyle(Color.accentColor)
@@ -626,6 +812,9 @@ private struct RoomNotificationsSettingsView: View {
 		.navigationTitle("الإشعارات")
 		.navigationBarTitleDisplayMode(.inline)
 		.navigationBarBackButtonHidden(true)
+		.onAppear {
+			refreshSystemStatus()
+		}
 		.toolbar {
 			ToolbarItem(placement: .topBarLeading) {
 				Button {
@@ -643,6 +832,47 @@ private struct RoomNotificationsSettingsView: View {
 			}
 		}
 		.environment(\.layoutDirection, .rightToLeft)
+	}
+
+	private func refreshSystemStatus() {
+		UNUserNotificationCenter.current().getNotificationSettings { settings in
+			DispatchQueue.main.async {
+				switch settings.authorizationStatus {
+				case .authorized, .provisional, .ephemeral:
+					notifEnabled = true
+					systemStatusText = "ستستقبل إشعارات متجر Room فورياً"
+				case .denied:
+					notifEnabled = false
+					systemStatusText = "مرفوضة من إعدادات الآيفون — فعّلها لتصلك"
+				default:
+					systemStatusText = "اضغط لتفعيل إشعارات النظام"
+				}
+			}
+		}
+	}
+
+	private func requestSystemNotificationPermission() {
+		let center = UNUserNotificationCenter.current()
+		center.getNotificationSettings { settings in
+			if settings.authorizationStatus == .denied {
+				DispatchQueue.main.async {
+					notifEnabled = false
+					if let url = URL(string: UIApplication.openSettingsURLString) {
+						UIApplication.shared.open(url)
+					}
+				}
+				return
+			}
+
+			center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+				DispatchQueue.main.async {
+					notifEnabled = granted
+					systemStatusText = granted
+						? "ستستقبل إشعارات متجر Room فورياً"
+						: "تم رفض إذن الإشعارات من النظام"
+				}
+			}
+		}
 	}
 }
 
@@ -773,7 +1003,6 @@ private struct RoomSettingsSocialRow: View {
 	}
 
 	let title: String
-	let subtitle: String
 	let kind: SocialKind
 
 	var body: some View {
@@ -814,10 +1043,6 @@ private struct RoomSettingsSocialRow: View {
 				.foregroundStyle(.white)
 
 			Spacer()
-
-			Text(subtitle)
-				.font(.caption)
-				.foregroundStyle(.gray)
 
 			Image(systemName: "chevron.left")
 				.font(.caption.bold())
