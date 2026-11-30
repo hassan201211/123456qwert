@@ -95,7 +95,6 @@ struct TabbarView: View {
 				.transition(.move(edge: .bottom).combined(with: .opacity))
 			}
 
-			// شاشة تحديث متجر Room عند توفر إصدار جديد
 			if let storeUpdate = roomStoreVM.availableStoreUpdate {
 				RoomSelfUpdateView(
 					updateInfo: storeUpdate,
@@ -467,7 +466,7 @@ struct RoomSourcesAndLibraryView: View {
 	}
 }
 
-// MARK: - 1. نماذج البيانات وجلب التطبيقات والتحديثات
+// MARK: - 1. نماذج البيانات وجلب التطبيقات والصور والتحديثات
 struct RoomStoreUpdateInfo: Codable, Equatable {
 	let version: String
 	let title: String?
@@ -548,6 +547,26 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 		self.downloadURL = downloadURL
 	}
 
+	private static func localizeModDescription(_ raw: String) -> String {
+		let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		if lower.contains("subscription unlocked") {
+			return "نسخة معدلة • الاشتراك المدفوع مفتوح بالكامل"
+		} else if lower.contains("premium") {
+			return "نسخة معدلة • جميع مزايا البريميوم مفعلة"
+		} else if lower.contains("pro") {
+			return "نسخة معدلة • نسخة البرو الاحترافية مفعلة"
+		} else if lower.contains("plus") {
+			return "نسخة معدلة • مزايا بلس الإضافية مفعلة"
+		} else if lower.contains("gold") {
+			return "نسخة معدلة • العضوية الذهبية مفعلة"
+		} else if lower.contains("vip") {
+			return "نسخة معدلة • عضوية VIP مفعلة"
+		} else if raw.isEmpty {
+			return "نسخة معدلة ومفتوحة المزايا"
+		}
+		return raw
+	}
+
 	init(from decoder: Decoder) throws {
 		let c = try decoder.container(keyedBy: CodingKeys.self)
 
@@ -568,9 +587,10 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 		self.version = rawVersion
 		self.updatedAt = rawDate
 
-		let desc = (try? c.decode(String.self, forKey: .localizedDescription)) ?? "نسخة معدلة ومفتوحة المزايا"
-		self.subtitle = desc
-		self.description = "\(desc) • الإصدار \(rawVersion) (تحديث \(rawDate))"
+		let rawDesc = (try? c.decode(String.self, forKey: .localizedDescription)) ?? ""
+		let arabicDesc = Self.localizeModDescription(rawDesc)
+		self.subtitle = arabicDesc
+		self.description = "\(arabicDesc) • الإصدار \(rawVersion) (آخر تحديث \(rawDate)). جاهز للتثبيت المباشر بدون قيود."
 
 		if let byteSize = try? c.decode(Int64.self, forKey: .size) {
 			let formatter = ByteCountFormatter()
@@ -629,7 +649,7 @@ struct RoomStoreApp: Identifiable, Codable, Hashable {
 
 		self.featured = nil
 		self.featuredTitle = resolvedName
-		self.featuredSubtitle = desc
+		self.featuredSubtitle = arabicDesc
 		self.minIOS = "iOS 15.0+"
 		self.downloads = "1.2K"
 		self.languages = "متعدد اللغات"
@@ -673,6 +693,14 @@ struct RoomAdminNotificationItem: Codable, Identifiable {
 	let title: String
 	let body: String
 	let type: String?
+}
+
+private struct ITunesLookupResponse: Decodable {
+	struct Item: Decodable {
+		let screenshotUrls: [String]?
+		let ipadScreenshotUrls: [String]?
+	}
+	let results: [Item]
 }
 
 // MARK: - أداة تحميل الـ IPA مع تتبع النسبة المئوية
@@ -745,6 +773,7 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var allApps: [RoomStoreApp] = []
 	@Published var favoriteIDs: Set<String> = []
 	@Published var ownedKeys: Set<String> = []
+	@Published var fetchedScreenshotsByBundle: [String: [String]] = [:]
 	@Published var isLoading = false
 
 	@Published var activeApp: RoomStoreApp? = nil
@@ -791,6 +820,47 @@ class RoomStoreViewModel: ObservableObject {
 	func configureEnvironment(certificate: CertificatePair?, context: NSManagedObjectContext) {
 		self.storedCertificate = certificate
 		self.storedContext = context
+	}
+
+	/// إرجاع صور المعاينة من apps.json أو من ذاكرة الجلب التلقائي
+	func screenshots(for app: RoomStoreApp) -> [String] {
+		if !app.screenshotURLs.isEmpty {
+			return app.screenshotURLs
+		}
+		return fetchedScreenshotsByBundle[app.safeBundleId] ?? []
+	}
+
+	/// جلب صور المعاينة الحقيقية تلقائياً من App Store عبر bundleID إذا لم تكن مضافة في apps.json
+	func loadScreenshotsIfNeeded(for app: RoomStoreApp) async {
+		if !app.screenshotURLs.isEmpty { return }
+		let key = app.safeBundleId
+		if fetchedScreenshotsByBundle[key] != nil { return }
+
+		var resolvedURLs: [String] = []
+
+		if let encodedBundle = key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+		   let lookupURL = URL(string: "https://itunes.apple.com/lookup?bundleId=\(encodedBundle)") {
+			if let (data, _) = try? await URLSession.shared.data(from: lookupURL),
+			   let decoded = try? JSONDecoder().decode(ITunesLookupResponse.self, from: data),
+			   let first = decoded.results.first {
+				let rawShots = (first.screenshotUrls?.isEmpty == false) ? (first.screenshotUrls ?? []) : (first.ipadScreenshotUrls ?? [])
+				resolvedURLs = rawShots.map { $0.replacingOccurrences(of: "http://", with: "https://") }
+			}
+		}
+
+		// بحث احتياطي باسم التطبيق في حال كان معرف الحزمة مخصصاً
+		if resolvedURLs.isEmpty,
+		   let encodedName = app.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+		   let searchURL = URL(string: "https://itunes.apple.com/search?term=\(encodedName)&entity=software&limit=1") {
+			if let (data, _) = try? await URLSession.shared.data(from: searchURL),
+			   let decoded = try? JSONDecoder().decode(ITunesLookupResponse.self, from: data),
+			   let first = decoded.results.first {
+				let rawShots = (first.screenshotUrls?.isEmpty == false) ? (first.screenshotUrls ?? []) : (first.ipadScreenshotUrls ?? [])
+				resolvedURLs = rawShots.map { $0.replacingOccurrences(of: "http://", with: "https://") }
+			}
+		}
+
+		fetchedScreenshotsByBundle[key] = resolvedURLs
 	}
 
 	func checkForStoreSelfUpdate() async {
@@ -1572,7 +1642,6 @@ struct RoomTodayView: View {
 	var body: some View {
 		ScrollView(showsIndicators: false) {
 			VStack(alignment: .leading, spacing: 22) {
-				// الهيدر العلوي: كبسولة "اليوم" على اليمين (بدون تاريخ) + أيقونة التطبيق الدائرية على اليسار
 				HStack(alignment: .center) {
 					Text("اليوم")
 						.font(.system(size: 26, weight: .heavy))
@@ -2328,7 +2397,7 @@ struct RoomSearchView: View {
 	}
 }
 
-// MARK: - 6. صفحة تفاصيل التطبيق + معاينة الصور والشرح
+// MARK: - 6. صفحة تفاصيل التطبيق + معاينة الصور التلقائية والشرح
 struct RoomAppDetailView: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
@@ -2370,6 +2439,10 @@ struct RoomAppDetailView: View {
 
 	private var percentInt: Int {
 		Int(min(max(viewModel.progressValue * 100, 0), 100))
+	}
+
+	private var displayScreenshots: [String] {
+		viewModel.screenshots(for: app)
 	}
 
 	var body: some View {
@@ -2452,7 +2525,8 @@ struct RoomAppDetailView: View {
 						.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
 						if selectedTab == 0 {
-							if !app.screenshotURLs.isEmpty {
+							// معرض صور المعاينة (يجلب الصور تلقائياً لأي تطبيق في apps.json)
+							if !displayScreenshots.isEmpty {
 								VStack(alignment: .leading, spacing: 10) {
 									Text("معاينة التطبيق")
 										.font(.title3.bold())
@@ -2460,7 +2534,7 @@ struct RoomAppDetailView: View {
 
 									ScrollView(.horizontal, showsIndicators: false) {
 										HStack(spacing: 12) {
-											ForEach(app.screenshotURLs, id: \.self) { shotURL in
+											ForEach(displayScreenshots, id: \.self) { shotURL in
 												Button {
 													selectedScreenshotURL = shotURL
 												} label: {
@@ -2783,6 +2857,9 @@ struct RoomAppDetailView: View {
 			}
 			.padding(.vertical, 10)
 			.background(Color.black.opacity(0.94))
+		}
+		.task(id: app.id) {
+			await viewModel.loadScreenshotsIfNeeded(for: app)
 		}
 		.environment(\.layoutDirection, .rightToLeft)
 		.sheet(isPresented: $showQueueSheet) {
