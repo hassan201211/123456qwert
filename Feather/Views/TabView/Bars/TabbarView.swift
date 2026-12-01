@@ -21,6 +21,7 @@ struct TabbarView: View {
 
 	@StateObject private var roomStoreVM = RoomStoreViewModel()
 	@State private var showInstallQueueSheet = false
+	@AppStorage("Room.hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
 
 	@Environment(\.managedObjectContext) private var viewContext
 	@Environment(\.scenePhase) private var scenePhase
@@ -79,6 +80,7 @@ struct TabbarView: View {
 
 			if roomStoreVM.installStage != .idle,
 			   roomStoreVM.availableStoreUpdate == nil,
+			   hasCompletedOnboarding,
 			   let activeApp = roomStoreVM.activeApp {
 				RoomFloatingInstallBar(
 					app: activeApp,
@@ -95,13 +97,24 @@ struct TabbarView: View {
 				.transition(.move(edge: .bottom).combined(with: .opacity))
 			}
 
-			if let storeUpdate = roomStoreVM.availableStoreUpdate {
+			if let storeUpdate = roomStoreVM.availableStoreUpdate, hasCompletedOnboarding {
 				RoomSelfUpdateView(
 					updateInfo: storeUpdate,
 					viewModel: roomStoreVM,
 					certificate: activeCertificate,
 					context: viewContext
 				)
+				.transition(.opacity)
+				.zIndex(998)
+			}
+
+			// شاشة الترحيب لأول مرة يفتح فيها المستخدم المتجر
+			if !hasCompletedOnboarding {
+				RoomWelcomeOnboardingView(viewModel: roomStoreVM) {
+					withAnimation(.easeInOut(duration: 0.35)) {
+						hasCompletedOnboarding = true
+					}
+				}
 				.transition(.opacity)
 				.zIndex(999)
 			}
@@ -112,12 +125,14 @@ struct TabbarView: View {
 			Self.applyOptimalInstallDefaults()
 			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
-			await roomStoreVM.checkForStoreSelfUpdate()
 			await roomStoreVM.fetchApps()
-			await roomStoreVM.fetchAdminPanelNotifications()
+			if hasCompletedOnboarding {
+				await roomStoreVM.checkForStoreSelfUpdate()
+				await roomStoreVM.fetchAdminPanelNotifications()
+			}
 		}
 		.onChange(of: scenePhase) { newPhase in
-			if newPhase == .active {
+			if newPhase == .active && hasCompletedOnboarding {
 				Task {
 					await roomStoreVM.checkForStoreSelfUpdate()
 					await roomStoreVM.fetchApps()
@@ -164,6 +179,210 @@ struct TabbarView: View {
 		} else {
 			TabEnum.view(for: tab)
 		}
+	}
+}
+
+// MARK: - شاشة الترحيب لأول تشغيل (Onboarding) بنفس تصميم الفيديو
+struct RoomWelcomeOnboardingView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var onComplete: () -> Void
+
+	@State private var isPreparing = false
+	@State private var didRequestNotifications = false
+
+	private var row1URLs: [String] {
+		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
+		let chunk = Array(urls.prefix(10))
+		return chunk.isEmpty ? Self.fallbackIconsRow1 : chunk
+	}
+
+	private var row2URLs: [String] {
+		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
+		let chunk = Array(urls.dropFirst(10).prefix(10))
+		return chunk.isEmpty ? Self.fallbackIconsRow2 : chunk
+	}
+
+	private var row3URLs: [String] {
+		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
+		let chunk = Array(urls.dropFirst(20).prefix(10))
+		return chunk.isEmpty ? Self.fallbackIconsRow3 : chunk
+	}
+
+	var body: some View {
+		ZStack {
+			Color.black.ignoresSafeArea()
+
+			VStack(spacing: 0) {
+				Spacer(minLength: 40)
+
+				// 3 صفوف متحركة من أيقونات التطبيقات والألعاب
+				VStack(spacing: 14) {
+					RoomInfiniteIconMarqueeRow(iconURLs: row1URLs, moveLeft: true, speed: 22)
+					RoomInfiniteIconMarqueeRow(iconURLs: row2URLs, moveLeft: false, speed: 18)
+					RoomInfiniteIconMarqueeRow(iconURLs: row3URLs, moveLeft: true, speed: 25)
+				}
+				.overlay(
+					HStack {
+						LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+							.frame(width: 28)
+						Spacer()
+						LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+							.frame(width: 28)
+					}
+					.allowsHitTesting(false)
+				)
+
+				Spacer(minLength: 36)
+
+				// النصوص الترحيبية بالوسط
+				VStack(spacing: 12) {
+					Text("كل التطبيقات التي تحبها، في مكان واحد")
+						.font(.system(size: 23, weight: .heavy))
+						.foregroundStyle(.white)
+						.multilineTextAlignment(.center)
+						.padding(.horizontal, 24)
+
+					Text("آلاف التطبيقات والألعاب بمميزات كاملة، ثبّتها بضغطة.")
+						.font(.subheadline)
+						.foregroundStyle(Color.white.opacity(0.68))
+						.multilineTextAlignment(.center)
+						.padding(.horizontal, 32)
+				}
+
+				Spacer(minLength: 32)
+
+				// زر "ابدأ" الأبيض الدائري أو مؤشر التحميل والتجهيز
+				if isPreparing {
+					VStack(spacing: 12) {
+						ProgressView()
+							.progressViewStyle(.circular)
+							.tint(.white)
+							.scaleEffect(1.25)
+
+						Text("جاري التحقق وتجهيز المتجر...")
+							.font(.subheadline.weight(.medium))
+							.foregroundStyle(Color.white.opacity(0.75))
+					}
+					.frame(height: 64)
+					.transition(.opacity)
+				} else {
+					Button {
+						startStorePreparation()
+					} label: {
+						Text("ابدأ")
+							.font(.headline.bold())
+							.foregroundStyle(.black)
+							.frame(width: 170, height: 52)
+							.background(Color.white)
+							.clipShape(Capsule())
+							.shadow(color: .white.opacity(0.18), radius: 12, y: 4)
+					}
+					.buttonStyle(.plain)
+					.frame(height: 64)
+					.transition(.opacity)
+				}
+
+				Spacer(minLength: 44)
+			}
+		}
+		.environment(\.layoutDirection, .rightToLeft)
+		.onAppear {
+			requestNotificationPermissionOnFirstLaunch()
+		}
+	}
+
+	private func requestNotificationPermissionOnFirstLaunch() {
+		guard !didRequestNotifications else { return }
+		didRequestNotifications = true
+		DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+			UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+				DispatchQueue.main.async {
+					UserDefaults.standard.set(granted, forKey: "Room.notifEnabled")
+				}
+			}
+		}
+	}
+
+	private func startStorePreparation() {
+		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+		withAnimation(.easeInOut(duration: 0.25)) {
+			isPreparing = true
+		}
+
+		Task {
+			if viewModel.allApps.count <= 1 {
+				await viewModel.fetchApps()
+			}
+			try? await Task.sleep(nanoseconds: 1_500_000_000)
+			await viewModel.checkForStoreSelfUpdate()
+			await viewModel.fetchAdminPanelNotifications()
+			onComplete()
+		}
+	}
+
+	private static let fallbackIconsRow1: [String] = [
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.zhiliaoapp.musically.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.picsart.studio.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.camerasideas.InstaShot.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.adobe.lrmobilephone.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.locket.Locket.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.alightcreative.motion.png"
+	]
+
+	private static let fallbackIconsRow2: [String] = [
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.gingerlabs.Notability.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.duolingo.DuolingoMobile.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.kinemaster.kios.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.firecore.infuse.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/co.visualsupply.cam.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.lightricks.Facetune2.png"
+	]
+
+	private static let fallbackIconsRow3: [String] = [
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.elevateapp.elevate.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.impalastudios.pianofree.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.readdle.PDFExpert5.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.campmobile.snow.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.lightricks.Enlight-Video.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.readdle.ReaddleDocsIPad.png"
+	]
+}
+
+private struct RoomInfiniteIconMarqueeRow: View {
+	let iconURLs: [String]
+	let moveLeft: Bool
+	let speed: Double
+
+	@State private var animateOffset = false
+
+	private var repeatedList: [String] {
+		iconURLs + iconURLs + iconURLs
+	}
+
+	private var singleSetWidth: CGFloat {
+		CGFloat(max(1, iconURLs.count)) * 78.0
+	}
+
+	var body: some View {
+		GeometryReader { _ in
+			HStack(spacing: 14) {
+				ForEach(Array(repeatedList.enumerated()), id: \.offset) { _, urlStr in
+					RoomAppIconView(urlString: urlStr, size: 64, radius: 16)
+						.overlay(
+							RoundedRectangle(cornerRadius: 16, style: .continuous)
+								.stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+						)
+				}
+			}
+			.offset(x: animateOffset ? (moveLeft ? -singleSetWidth : 0) : (moveLeft ? 0 : -singleSetWidth))
+			.onAppear {
+				withAnimation(.linear(duration: speed).repeatForever(autoreverses: false)) {
+					animateOffset = true
+				}
+			}
+		}
+		.frame(height: 66)
+		.clipped()
 	}
 }
 
