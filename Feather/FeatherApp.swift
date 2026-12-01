@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import AVKit
 import UserNotifications
 import Nuke
 import IDeviceSwift
@@ -19,7 +20,7 @@ struct FeatherApp: App {
     @StateObject var downloadManager = DownloadManager.shared
     let storage = Storage.shared
     
-    @State private var showLaunchSplash: Bool = true
+    @State private var showLaunchVideo: Bool = true
     private let defaultRoomColor = "#00C896"
     
     var body: some Scene {
@@ -35,16 +36,20 @@ struct FeatherApp: App {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 
-                // شاشة البداية بصورتك المتحركة عند فتح التطبيق
-                if showLaunchSplash {
-                    RoomCustomSplashView()
-                        .transition(.opacity.combined(with: .scale(scale: 1.04)))
-                        .zIndex(9999)
+                // شاشة البداية بالفيديو من ملفات التطبيق
+                if showLaunchVideo {
+                    RoomVideoSplashView(resourceName: "intro", fileExtension: "mp4") {
+                        withAnimation(.easeInOut(duration: 0.3)) {
+                            showLaunchVideo = false
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(9999)
                 }
             }
             .tint(Color(hex: UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? defaultRoomColor))
             .animation(.smooth, value: downloadManager.manualDownloads.description)
-            .animation(.easeInOut(duration: 0.35), value: showLaunchSplash)
+            .animation(.easeInOut(duration: 0.3), value: showLaunchVideo)
             .onReceive(NotificationCenter.default.publisher(for: .heartbeatInvalidHost)) { _ in
                 DispatchQueue.main.async {
                     UIAlertController.showAlertWithOk(
@@ -60,12 +65,6 @@ struct FeatherApp: App {
                 
                 let activeHex = UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? defaultRoomColor
                 UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color(hex: activeHex))
-                
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        showLaunchSplash = false
-                    }
-                }
             }
         }
     }
@@ -149,92 +148,87 @@ struct FeatherApp: App {
     }
 }
 
-// MARK: - شاشة البداية بصورتك الخاصة مع حركة انسيابية (Animated Splash Image)
-struct RoomCustomSplashView: View {
-    // ضع رابط صورتك المباشر هنا (مثلاً من GitHub raw) أو ارفعها باسم splash_logo داخل Assets
-    private let customSplashImageURL = ""
+// MARK: - مشغل فيديو شاشة البداية من ملف داخل التطبيق
+struct RoomVideoSplashView: View {
+    let resourceName: String
+    let fileExtension: String
+    var onFinished: () -> Void
 
-    @State private var scaleEffectValue: CGFloat = 0.78
-    @State private var opacityValue: Double = 0.0
-    @State private var floatOffset: CGFloat = 10
-    @State private var glowPulse: Bool = false
+    @State private var player: AVPlayer? = nil
+    @State private var didFinish = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // توهج متحرك خلف صورتك
-            Circle()
-                .fill(Color.accentColor.opacity(glowPulse ? 0.28 : 0.12))
-                .frame(width: 260, height: 260)
-                .blur(radius: 45)
-                .scaleEffect(glowPulse ? 1.15 : 0.92)
-
-            VStack(spacing: 24) {
-                Spacer()
-
-                // عرض صورتك مع حركة تكبير وطفو ناعمة
-                Group {
-                    if let uiImage = UIImage(named: "splash_logo") {
-                        Image(uiImage: uiImage)
-                            .resizable()
-                            .scaledToFit()
-                    } else if !customSplashImageURL.isEmpty, let url = URL(string: customSplashImageURL) {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFit()
-                            default:
-                                fallbackIcon
-                            }
-                        }
-                    } else {
-                        fallbackIcon
-                    }
-                }
-                .frame(width: 170, height: 170)
-                .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
-                .shadow(color: Color.accentColor.opacity(0.35), radius: 24, y: 10)
-                .scaleEffect(scaleEffectValue)
-                .offset(y: floatOffset)
-                .opacity(opacityValue)
-
-                Spacer()
-
-                // مؤشر تحميل سفلي
-                VStack(spacing: 10) {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .tint(Color.accentColor)
-                        .scaleEffect(1.15)
-
-                    Text("جاري فتح المتجر...")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.white.opacity(0.65))
-                }
-                .padding(.bottom, 50)
-                .opacity(opacityValue)
+            if let player {
+                RoomRawVideoLayer(player: player)
+                    .ignoresSafeArea()
             }
         }
-        .environment(\.layoutDirection, .rightToLeft)
         .onAppear {
-            withAnimation(.spring(response: 0.65, dampingFraction: 0.72)) {
-                scaleEffectValue = 1.0
-                opacityValue = 1.0
-                floatOffset = -4
-            }
-            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
-                glowPulse = true
-                floatOffset = 4
-            }
+            startPlayback()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
         }
     }
 
-    private var fallbackIcon: some View {
-        FRAppIconView(size: 140)
-            .clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
+    private func startPlayback() {
+        guard let videoURL = Bundle.main.url(forResource: resourceName, withExtension: fileExtension) else {
+            // إذا لم يُضمّن ملف الفيديو داخل حزمة التطبيق، يدخل للمتجر مباشرة بدون تعليق
+            finishOnce()
+            return
+        }
+
+        let avPlayer = AVPlayer(url: videoURL)
+        avPlayer.isMuted = true
+        self.player = avPlayer
+
+        NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: avPlayer.currentItem,
+            queue: .main
+        ) { _ in
+            finishOnce()
+        }
+
+        // مؤقت أمان أقصى 6 ثوانٍ حتى لا يبقى عالقاً في حال حدوث أي خلل في الفيديو
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) {
+            finishOnce()
+        }
+
+        avPlayer.play()
+    }
+
+    private func finishOnce() {
+        guard !didFinish else { return }
+        didFinish = true
+        player?.pause()
+        onFinished()
+    }
+}
+
+private struct RoomRawVideoLayer: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> UIView {
+        let view = PlayerContainerView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspectFill
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if let v = uiView as? PlayerContainerView {
+            v.playerLayer.player = player
+        }
+    }
+
+    private final class PlayerContainerView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
     }
 }
 
