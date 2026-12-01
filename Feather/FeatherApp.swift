@@ -19,21 +19,32 @@ struct FeatherApp: App {
     @StateObject var downloadManager = DownloadManager.shared
     let storage = Storage.shared
     
+    @State private var showLaunchSplash: Bool = true
     private let defaultRoomColor = "#00C896"
     
     var body: some Scene {
         WindowGroup {
-            VStack {
-                DownloadHeaderView(downloadManager: downloadManager)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+            ZStack {
+                VStack {
+                    DownloadHeaderView(downloadManager: downloadManager)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    
+                    TabbarView()
+                        .environment(\.managedObjectContext, storage.context)
+                        .onOpenURL(perform: _handleURL)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
                 
-                TabbarView()
-                    .environment(\.managedObjectContext, storage.context)
-                    .onOpenURL(perform: _handleURL)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                // شاشة البداية بصورتك المتحركة عند فتح التطبيق
+                if showLaunchSplash {
+                    RoomCustomSplashView()
+                        .transition(.opacity.combined(with: .scale(scale: 1.04)))
+                        .zIndex(9999)
+                }
             }
             .tint(Color(hex: UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? defaultRoomColor))
             .animation(.smooth, value: downloadManager.manualDownloads.description)
+            .animation(.easeInOut(duration: 0.35), value: showLaunchSplash)
             .onReceive(NotificationCenter.default.publisher(for: .heartbeatInvalidHost)) { _ in
                 DispatchQueue.main.async {
                     UIAlertController.showAlertWithOk(
@@ -49,6 +60,12 @@ struct FeatherApp: App {
                 
                 let activeHex = UserDefaults.standard.string(forKey: "Feather.userTintColor") ?? defaultRoomColor
                 UIApplication.topViewController()?.view.window?.tintColor = UIColor(Color(hex: activeHex))
+                
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        showLaunchSplash = false
+                    }
+                }
             }
         }
     }
@@ -129,6 +146,95 @@ struct FeatherApp: App {
                 return
             }
         }
+    }
+}
+
+// MARK: - شاشة البداية بصورتك الخاصة مع حركة انسيابية (Animated Splash Image)
+struct RoomCustomSplashView: View {
+    // ضع رابط صورتك المباشر هنا (مثلاً من GitHub raw) أو ارفعها باسم splash_logo داخل Assets
+    private let customSplashImageURL = ""
+
+    @State private var scaleEffectValue: CGFloat = 0.78
+    @State private var opacityValue: Double = 0.0
+    @State private var floatOffset: CGFloat = 10
+    @State private var glowPulse: Bool = false
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            // توهج متحرك خلف صورتك
+            Circle()
+                .fill(Color.accentColor.opacity(glowPulse ? 0.28 : 0.12))
+                .frame(width: 260, height: 260)
+                .blur(radius: 45)
+                .scaleEffect(glowPulse ? 1.15 : 0.92)
+
+            VStack(spacing: 24) {
+                Spacer()
+
+                // عرض صورتك مع حركة تكبير وطفو ناعمة
+                Group {
+                    if let uiImage = UIImage(named: "splash_logo") {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                    } else if !customSplashImageURL.isEmpty, let url = URL(string: customSplashImageURL) {
+                        AsyncImage(url: url) { phase in
+                            switch phase {
+                            case .success(let image):
+                                image
+                                    .resizable()
+                                    .scaledToFit()
+                            default:
+                                fallbackIcon
+                            }
+                        }
+                    } else {
+                        fallbackIcon
+                    }
+                }
+                .frame(width: 170, height: 170)
+                .clipShape(RoundedRectangle(cornerRadius: 34, style: .continuous))
+                .shadow(color: Color.accentColor.opacity(0.35), radius: 24, y: 10)
+                .scaleEffect(scaleEffectValue)
+                .offset(y: floatOffset)
+                .opacity(opacityValue)
+
+                Spacer()
+
+                // مؤشر تحميل سفلي
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(Color.accentColor)
+                        .scaleEffect(1.15)
+
+                    Text("جاري فتح المتجر...")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                }
+                .padding(.bottom, 50)
+                .opacity(opacityValue)
+            }
+        }
+        .environment(\.layoutDirection, .rightToLeft)
+        .onAppear {
+            withAnimation(.spring(response: 0.65, dampingFraction: 0.72)) {
+                scaleEffectValue = 1.0
+                opacityValue = 1.0
+                floatOffset = -4
+            }
+            withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
+                glowPulse = true
+                floatOffset = 4
+            }
+        }
+    }
+
+    private var fallbackIcon: some View {
+        FRAppIconView(size: 140)
+            .clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
     }
 }
 
