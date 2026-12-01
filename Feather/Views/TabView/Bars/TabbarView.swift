@@ -108,7 +108,6 @@ struct TabbarView: View {
 				.zIndex(998)
 			}
 
-			// شاشة الترحيب لأول مرة يفتح فيها المستخدم المتجر
 			if !hasCompletedOnboarding {
 				RoomWelcomeOnboardingView(viewModel: roomStoreVM) {
 					withAnimation(.easeInOut(duration: 0.35)) {
@@ -173,7 +172,7 @@ struct TabbarView: View {
 		} else if key.contains("التطبيقات") || key.contains("library") {
 			RoomAppsView(viewModel: roomStoreVM)
 		} else if key.contains("المصادر") || key.contains("source") {
-			RoomSourcesAndLibraryView(sourcesTab: tab)
+			RoomSourcesAndLibraryView(sourcesTab: tab, viewModel: roomStoreVM)
 		} else if key.contains("البحث") || key.contains("بحث") || key.contains("search") {
 			RoomSearchView(viewModel: roomStoreVM)
 		} else {
@@ -182,7 +181,303 @@ struct TabbarView: View {
 	}
 }
 
-// MARK: - شاشة الترحيب لأول تشغيل (Onboarding) بنفس تصميم الفيديو
+// MARK: - أزرار الشريط العلوي (جرس الإشعارات مع العداد + أيقونة الإعدادات)
+struct RoomTopHeaderActions: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var onNotificationsTap: () -> Void
+	var onSettingsTap: () -> Void
+
+	var body: some View {
+		HStack(spacing: 10) {
+			// زر جرس الإشعارات مع شارة العدد غير المقروء
+			Button(action: onNotificationsTap) {
+				ZStack(alignment: .topTrailing) {
+					Circle()
+						.fill(Color(white: 0.14))
+						.frame(width: 42, height: 42)
+						.overlay(
+							Circle()
+								.stroke(Color.white.opacity(0.12), lineWidth: 0.9)
+						)
+						.overlay(
+							Image(systemName: viewModel.unreadNotificationsCount > 0 ? "bell.badge.fill" : "bell.fill")
+								.font(.system(size: 17, weight: .semibold))
+								.foregroundStyle(viewModel.unreadNotificationsCount > 0 ? Color.accentColor : .white)
+						)
+
+					if viewModel.unreadNotificationsCount > 0 {
+						Text("\(min(viewModel.unreadNotificationsCount, 99))")
+							.font(.system(size: 10, weight: .bold))
+							.foregroundStyle(.white)
+							.padding(.horizontal, 5)
+							.frame(minWidth: 18, minHeight: 18)
+							.background(Color.red)
+							.clipShape(Capsule())
+							.overlay(
+								Capsule().stroke(Color.black, lineWidth: 1.5)
+							)
+							.offset(x: 3, y: -3)
+					}
+				}
+			}
+			.buttonStyle(.plain)
+
+			// زر أيقونة التطبيق لفتح الإعدادات
+			RoomAppIconSettingsButton(action: onSettingsTap)
+		}
+	}
+}
+
+struct RoomAppIconSettingsButton: View {
+	var action: () -> Void
+
+	var body: some View {
+		Button(action: action) {
+			ZStack {
+				Circle()
+					.fill(Color(white: 0.14))
+					.frame(width: 42, height: 42)
+					.overlay(
+						Circle()
+							.stroke(Color.accentColor.opacity(0.35), lineWidth: 1.2)
+					)
+					.shadow(color: Color.accentColor.opacity(0.18), radius: 8, y: 2)
+
+				FRAppIconView(size: 32)
+					.clipShape(Circle())
+			}
+		}
+		.buttonStyle(.plain)
+	}
+}
+
+// MARK: - مركز الإشعارات الكامل داخل التطبيق (All App Notifications Center)
+struct RoomNotificationCenterView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@Environment(\.dismiss) private var dismiss
+	@State private var selectedFilter: String = "all"
+	@State private var selectedAppFromNotif: RoomStoreApp? = nil
+
+	private struct FilterTab: Identifiable {
+		let id: String
+		let title: String
+	}
+
+	private let tabs: [FilterTab] = [
+		FilterTab(id: "all", title: "الكل"),
+		FilterTab(id: "update", title: "تحديثات"),
+		FilterTab(id: "new_app", title: "تطبيقات جديدة"),
+		FilterTab(id: "news", title: "أخبار وإعلانات")
+	]
+
+	private var filteredItems: [RoomStoredNotification] {
+		if selectedFilter == "all" {
+			return viewModel.notificationFeed
+		}
+		return viewModel.notificationFeed.filter { $0.category == selectedFilter }
+	}
+
+	var body: some View {
+		NavigationStack {
+			ZStack {
+				Color.black.ignoresSafeArea()
+
+				VStack(spacing: 14) {
+					// شريط تصنيف أنواع الإشعارات
+					ScrollView(.horizontal, showsIndicators: false) {
+						HStack(spacing: 8) {
+							ForEach(tabs) { tab in
+								let active = (selectedFilter == tab.id)
+								Button {
+									withAnimation(.easeInOut(duration: 0.2)) {
+										selectedFilter = tab.id
+									}
+								} label: {
+									Text(tab.title)
+										.font(.caption.bold())
+										.padding(.horizontal, 15)
+										.padding(.vertical, 8)
+										.background(active ? Color.accentColor : Color(white: 0.14))
+										.foregroundStyle(active ? .black : .white)
+										.clipShape(Capsule())
+								}
+								.buttonStyle(.plain)
+							}
+						}
+						.padding(.horizontal, 16)
+					}
+					.padding(.top, 6)
+
+					if filteredItems.isEmpty {
+						Spacer()
+						VStack(spacing: 12) {
+							Circle()
+								.fill(Color(white: 0.12))
+								.frame(width: 68, height: 68)
+								.overlay(
+									Image(systemName: "bell.slash")
+										.font(.title2)
+										.foregroundStyle(.gray)
+								)
+							Text("لا توجد إشعارات في هذا القسم")
+								.font(.headline)
+								.foregroundStyle(.white)
+							Text("ستظهر هنا جميع تحديثات التطبيقات وأخبار متجر Room فور وصولها.")
+								.font(.caption)
+								.foregroundStyle(.gray)
+								.multilineTextAlignment(.center)
+								.padding(.horizontal, 36)
+						}
+						Spacer()
+					} else {
+						ScrollView(showsIndicators: false) {
+							VStack(spacing: 12) {
+								ForEach(filteredItems) { item in
+									RoomNotificationCardRow(item: item) {
+										viewModel.markNotificationRead(item.id)
+										if let bID = item.relatedBundleId,
+										   let matched = viewModel.allApps.first(where: { $0.safeBundleId == bID }) {
+											selectedAppFromNotif = matched
+										}
+									}
+								}
+							}
+							.padding(.horizontal, 16)
+							.padding(.bottom, 30)
+						}
+					}
+				}
+			}
+			.navigationTitle("الإشعارات")
+			.navigationBarTitleDisplayMode(.inline)
+			.toolbar {
+				ToolbarItem(placement: .topBarLeading) {
+					Button {
+						dismiss()
+					} label: {
+						Circle()
+							.fill(Color(white: 0.16))
+							.frame(width: 34, height: 34)
+							.overlay(
+								Image(systemName: "xmark")
+									.font(.caption.bold())
+									.foregroundStyle(.white)
+							)
+					}
+				}
+
+				ToolbarItem(placement: .topBarTrailing) {
+					if !viewModel.notificationFeed.isEmpty {
+						Button {
+							withAnimation {
+								viewModel.markAllNotificationsRead()
+							}
+						} label: {
+							Text("قراءة الكل")
+								.font(.caption.bold())
+								.foregroundStyle(Color.accentColor)
+						}
+					}
+				}
+			}
+		}
+		.onAppear {
+			viewModel.markAllNotificationsRead()
+		}
+		.sheet(item: $selectedAppFromNotif) { app in
+			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.environment(\.layoutDirection, .rightToLeft)
+		.preferredColorScheme(.dark)
+	}
+}
+
+private struct RoomNotificationCardRow: View {
+	let item: RoomStoredNotification
+	var onTap: () -> Void
+
+	private var badgeInfo: (title: String, icon: String, color: Color) {
+		switch item.category {
+		case "update":
+			return ("تحديث تطبيق", "arrow.triangle.2.circlepath.circle.fill", Color.accentColor)
+		case "new_app":
+			return ("تطبيق جديد", "plus.app.fill", Color.green)
+		default:
+			return ("إعلان المتجر", "megaphone.fill", Color.orange)
+		}
+	}
+
+	private var formattedDate: String {
+		let f = RelativeDateTimeFormatter()
+		f.locale = Locale(identifier: "ar")
+		f.unitsStyle = .short
+		return f.localizedString(for: item.date, relativeTo: Date())
+	}
+
+	var body: some View {
+		Button(action: onTap) {
+			HStack(alignment: .top, spacing: 12) {
+				if let iconStr = item.iconURL, !iconStr.isEmpty {
+					RoomAppIconView(urlString: iconStr, size: 46, radius: 12)
+				} else {
+					RoundedRectangle(cornerRadius: 12, style: .continuous)
+						.fill(badgeInfo.color.opacity(0.18))
+						.frame(width: 46, height: 46)
+						.overlay(
+							Image(systemName: badgeInfo.icon)
+								.font(.title3)
+								.foregroundStyle(badgeInfo.color)
+						)
+				}
+
+				VStack(alignment: .leading, spacing: 5) {
+					HStack(spacing: 6) {
+						Text(badgeInfo.title)
+							.font(.system(size: 10, weight: .bold))
+							.foregroundStyle(badgeInfo.color)
+							.padding(.horizontal, 8)
+							.padding(.vertical, 3)
+							.background(badgeInfo.color.opacity(0.15))
+							.clipShape(Capsule())
+
+						Spacer()
+
+						Text(formattedDate)
+							.font(.caption2)
+							.foregroundStyle(.gray)
+
+						if !item.isRead {
+							Circle()
+								.fill(Color.accentColor)
+								.frame(width: 7, height: 7)
+						}
+					}
+
+					Text(item.title)
+						.font(.subheadline.bold())
+						.foregroundStyle(.white)
+						.multilineTextAlignment(.leading)
+
+					Text(item.body)
+						.font(.caption)
+						.foregroundStyle(Color.white.opacity(0.75))
+						.lineSpacing(4)
+						.multilineTextAlignment(.leading)
+				}
+			}
+			.padding(14)
+			.background(Color(white: item.isRead ? 0.10 : 0.14))
+			.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+			.overlay(
+				RoundedRectangle(cornerRadius: 18, style: .continuous)
+					.stroke(item.isRead ? Color.white.opacity(0.06) : Color.accentColor.opacity(0.35), lineWidth: 0.9)
+			)
+		}
+		.buttonStyle(.plain)
+	}
+}
+
+// MARK: - شاشة الترحيب لأول تشغيل (Onboarding)
 struct RoomWelcomeOnboardingView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	var onComplete: () -> Void
@@ -215,7 +510,6 @@ struct RoomWelcomeOnboardingView: View {
 			VStack(spacing: 0) {
 				Spacer(minLength: 40)
 
-				// 3 صفوف متحركة من أيقونات التطبيقات والألعاب
 				VStack(spacing: 14) {
 					RoomInfiniteIconMarqueeRow(iconURLs: row1URLs, moveLeft: true, speed: 22)
 					RoomInfiniteIconMarqueeRow(iconURLs: row2URLs, moveLeft: false, speed: 18)
@@ -234,7 +528,6 @@ struct RoomWelcomeOnboardingView: View {
 
 				Spacer(minLength: 36)
 
-				// النصوص الترحيبية بالوسط
 				VStack(spacing: 12) {
 					Text("كل التطبيقات التي تحبها، في مكان واحد")
 						.font(.system(size: 23, weight: .heavy))
@@ -251,7 +544,6 @@ struct RoomWelcomeOnboardingView: View {
 
 				Spacer(minLength: 32)
 
-				// زر "ابدأ" الأبيض الدائري أو مؤشر التحميل والتجهيز
 				if isPreparing {
 					VStack(spacing: 12) {
 						ProgressView()
@@ -386,30 +678,6 @@ private struct RoomInfiniteIconMarqueeRow: View {
 	}
 }
 
-// MARK: - زر أيقونة التطبيق الدائري لفتح الإعدادات
-struct RoomAppIconSettingsButton: View {
-	var action: () -> Void
-
-	var body: some View {
-		Button(action: action) {
-			ZStack {
-				Circle()
-					.fill(Color(white: 0.14))
-					.frame(width: 42, height: 42)
-					.overlay(
-						Circle()
-							.stroke(Color.accentColor.opacity(0.35), lineWidth: 1.2)
-					)
-					.shadow(color: Color.accentColor.opacity(0.18), radius: 8, y: 2)
-
-				FRAppIconView(size: 32)
-					.clipShape(Circle())
-			}
-		}
-		.buttonStyle(.plain)
-	}
-}
-
 // MARK: - مشغل التثبيت المخفي
 struct RoomHiddenWebInstallerView: UIViewRepresentable {
 	let url: URL
@@ -457,7 +725,7 @@ struct RoomHiddenWebInstallerView: UIViewRepresentable {
 	}
 }
 
-// MARK: - شاشة تحديث متجر Room (زر حدّث الآن + شريط التقدم + النسبة الدوّارة)
+// MARK: - شاشة تحديث متجر Room
 struct RoomSelfUpdateView: View {
 	let updateInfo: RoomStoreUpdateInfo
 	@ObservedObject var viewModel: RoomStoreViewModel
@@ -644,8 +912,10 @@ struct RoomSelfUpdateView: View {
 // MARK: - 0. دمج المصادر + استيراد وتوقيع ملفات IPA
 struct RoomSourcesAndLibraryView: View {
 	let sourcesTab: TabEnum
+	@ObservedObject var viewModel: RoomStoreViewModel
 	@State private var selectedSection = 0
 	@State private var showSettings = false
+	@State private var showNotifications = false
 
 	private var libraryTab: TabEnum {
 		TabEnum.defaultTabs.first {
@@ -663,9 +933,11 @@ struct RoomSourcesAndLibraryView: View {
 				}
 				.pickerStyle(.segmented)
 
-				RoomAppIconSettingsButton {
-					showSettings = true
-				}
+				RoomTopHeaderActions(
+					viewModel: viewModel,
+					onNotificationsTap: { showNotifications = true },
+					onSettingsTap: { showSettings = true }
+				)
 			}
 			.padding(.horizontal)
 			.padding(.vertical, 8)
@@ -679,13 +951,27 @@ struct RoomSourcesAndLibraryView: View {
 		}
 		.background(Color.black.ignoresSafeArea())
 		.environment(\.layoutDirection, .rightToLeft)
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
+		}
 		.sheet(isPresented: $showSettings) {
 			TabEnum.view(for: .settings)
 		}
 	}
 }
 
-// MARK: - 1. نماذج البيانات وجلب التطبيقات والصور والتحديثات
+// MARK: - 1. نماذج البيانات والإشعارات وجلب التطبيقات
+struct RoomStoredNotification: Identifiable, Codable, Equatable {
+	let id: String
+	let title: String
+	let body: String
+	let category: String // "update", "new_app", "news"
+	let date: Date
+	var isRead: Bool
+	let iconURL: String?
+	let relatedBundleId: String?
+}
+
 struct RoomStoreUpdateInfo: Codable, Equatable {
 	let version: String
 	let title: String?
@@ -912,6 +1198,8 @@ struct RoomAdminNotificationItem: Codable, Identifiable {
 	let title: String
 	let body: String
 	let type: String?
+	let iconURL: String?
+	let bundleId: String?
 }
 
 private struct ITunesLookupResponse: Decodable {
@@ -993,6 +1281,7 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var favoriteIDs: Set<String> = []
 	@Published var ownedKeys: Set<String> = []
 	@Published var fetchedScreenshotsByBundle: [String: [String]] = [:]
+	@Published var notificationFeed: [RoomStoredNotification] = []
 	@Published var isLoading = false
 
 	@Published var activeApp: RoomStoreApp? = nil
@@ -1026,13 +1315,95 @@ class RoomStoreViewModel: ObservableObject {
 	private let ownedStorageKey = "Room.ownedAppKeys"
 	private let knownVersionsKey = "Room.knownAppVersions"
 	private let seenAdminNotifsKey = "Room.seenAdminNotifIDs"
+	private let feedStorageKey = "Room.savedNotificationFeed"
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
 	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
 	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"
 
+	var unreadNotificationsCount: Int {
+		notificationFeed.filter { !$0.isRead }.count
+	}
+
 	init() {
 		if let saved = UserDefaults.standard.array(forKey: ownedStorageKey) as? [String] {
 			self.ownedKeys = Set(saved)
+		}
+		loadNotificationFeed()
+	}
+
+	private func loadNotificationFeed() {
+		if let data = UserDefaults.standard.data(forKey: feedStorageKey),
+		   let decoded = try? JSONDecoder().decode([RoomStoredNotification].self, from: data),
+		   !decoded.isEmpty {
+			self.notificationFeed = decoded
+		} else {
+			// إشعار الترحيب الافتراضي في البداية
+			let welcome = RoomStoredNotification(
+				id: "welcome_room_store_init",
+				title: "أهلاً بك في متجر Room 👋",
+				body: "هنا ستصلك جميع الإشعارات الفورية عند تحديث أي تطبيق، إضافة تطبيقات جديدة، أو نشر أخبار وإعلانات المتجر.",
+				category: "news",
+				date: Date(),
+				isRead: false,
+				iconURL: nil,
+				relatedBundleId: nil
+			)
+			self.notificationFeed = [welcome]
+			saveNotificationFeed()
+		}
+	}
+
+	private func saveNotificationFeed() {
+		let trimmed = Array(notificationFeed.prefix(60))
+		if let data = try? JSONEncoder().encode(trimmed) {
+			UserDefaults.standard.set(data, forKey: feedStorageKey)
+		}
+	}
+
+	func appendNotificationToFeed(
+		id: String,
+		title: String,
+		body: String,
+		category: String,
+		iconURL: String? = nil,
+		relatedBundleId: String? = nil,
+		alsoSendSystemBanner: Bool = true
+	) {
+		if notificationFeed.contains(where: { $0.id == id }) { return }
+
+		let entry = RoomStoredNotification(
+			id: id,
+			title: title,
+			body: body,
+			category: category,
+			date: Date(),
+			isRead: false,
+			iconURL: iconURL,
+			relatedBundleId: relatedBundleId
+		)
+		notificationFeed.insert(entry, at: 0)
+		saveNotificationFeed()
+
+		if alsoSendSystemBanner {
+			sendLocalNotification(id: id, title: title, body: body)
+		}
+	}
+
+	func markNotificationRead(_ id: String) {
+		if let idx = notificationFeed.firstIndex(where: { $0.id == id }), !notificationFeed[idx].isRead {
+			notificationFeed[idx].isRead = true
+			saveNotificationFeed()
+		}
+	}
+
+	func markAllNotificationsRead() {
+		var changed = false
+		for i in notificationFeed.indices where !notificationFeed[i].isRead {
+			notificationFeed[i].isRead = true
+			changed = true
+		}
+		if changed {
+			saveNotificationFeed()
 		}
 	}
 
@@ -1091,6 +1462,13 @@ class RoomStoreViewModel: ObservableObject {
 			if !remoteInfo.downloadURL.isEmpty,
 			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
 				self.availableStoreUpdate = remoteInfo
+				appendNotificationToFeed(
+					id: "store_update_\(remoteInfo.version)",
+					title: remoteInfo.title ?? "تحديث جديد لمتجر Room (\(remoteInfo.version)) 🚀",
+					body: remoteInfo.message ?? "يتوفر إصدار جديد من متجر Room بمميزات وحماية أقوى.",
+					category: "update",
+					alsoSendSystemBanner: false
+				)
 			} else if !isUpdatingStore {
 				self.availableStoreUpdate = nil
 			}
@@ -1405,24 +1783,30 @@ class RoomStoreViewModel: ObservableObject {
 			return
 		}
 
-		if notifEnabled {
-			for app in fetchedApps {
-				let key = app.safeBundleId
-				if let oldVersion = previousMap[key] {
-					if oldVersion != app.version && notifyUpdate {
-						sendLocalNotification(
-							id: "update_\(key)_\(app.version)",
-							title: "تحديث جديد متوفر 🔄",
-							body: "تم تحديث \(app.name) إلى الإصدار \(app.version) — متاح الآن في متجر Room."
-						)
-					}
-				} else if notifyNew {
-					sendLocalNotification(
-						id: "new_\(key)_\(app.version)",
-						title: "تطبيق جديد في متجر Room 🆕",
-						body: "تمت إضافة \(app.name) (الإصدار \(app.version)) — اضغط للتثبيت الآن."
+		for app in fetchedApps {
+			let key = app.safeBundleId
+			if let oldVersion = previousMap[key] {
+				if oldVersion != app.version {
+					appendNotificationToFeed(
+						id: "update_\(key)_\(app.version)",
+						title: "تحديث جديد: \(app.name) 🔄",
+						body: "تم تحديث \(app.name) إلى الإصدار \(app.version) — اضغط للتثبيت الآن.",
+						category: "update",
+						iconURL: app.iconURL,
+						relatedBundleId: key,
+						alsoSendSystemBanner: notifEnabled && notifyUpdate
 					)
 				}
+			} else {
+				appendNotificationToFeed(
+					id: "new_\(key)_\(app.version)",
+					title: "تطبيق جديد: \(app.name) 🆕",
+					body: "تمت إضافة \(app.name) (الإصدار \(app.version)) إلى متجر Room.",
+					category: "new_app",
+					iconURL: app.iconURL,
+					relatedBundleId: key,
+					alsoSendSystemBanner: notifEnabled && notifyNew
+				)
 			}
 		}
 
@@ -1431,9 +1815,8 @@ class RoomStoreViewModel: ObservableObject {
 
 	func fetchAdminPanelNotifications() async {
 		let defaults = UserDefaults.standard
-		guard defaults.bool(forKey: "Room.notifEnabled") else { return }
+		let notifEnabled = defaults.bool(forKey: "Room.notifEnabled")
 		let notifyNews = defaults.object(forKey: "Room.notifNews") == nil ? true : defaults.bool(forKey: "Room.notifNews")
-		guard notifyNews else { return }
 
 		guard let url = URL(string: "\(adminNotificationsURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 
@@ -1448,10 +1831,15 @@ class RoomStoreViewModel: ObservableObject {
 			for item in items where !seenIDs.contains(item.id) {
 				seenIDs.insert(item.id)
 				updated = true
-				sendLocalNotification(
+				let cat = (item.type == "update" || item.type == "new_app") ? (item.type ?? "news") : "news"
+				appendNotificationToFeed(
 					id: "admin_\(item.id)",
 					title: item.title,
-					body: item.body
+					body: item.body,
+					category: cat,
+					iconURL: item.iconURL,
+					relatedBundleId: item.bundleId,
+					alsoSendSystemBanner: notifEnabled && notifyNews
 				)
 			}
 
@@ -1854,6 +2242,7 @@ struct RoomTodayView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@State private var selectedApp: RoomStoreApp? = nil
 	@State private var showSettings = false
+	@State private var showNotifications = false
 
 	var body: some View {
 		ScrollView(showsIndicators: false) {
@@ -1874,9 +2263,11 @@ struct RoomTodayView: View {
 
 					Spacer()
 
-					RoomAppIconSettingsButton {
-						showSettings = true
-					}
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
 				}
 				.padding(.horizontal, 16)
 
@@ -1951,6 +2342,9 @@ struct RoomTodayView: View {
 		.environment(\.layoutDirection, .rightToLeft)
 		.sheet(item: $selectedApp) { app in
 			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
 		}
 		.sheet(isPresented: $showSettings) {
 			TabEnum.view(for: .settings)
@@ -2153,6 +2547,7 @@ struct RoomAppsView: View {
 	@State private var selectedFilter = "all"
 	@State private var selectedApp: RoomStoreApp? = nil
 	@State private var showSettings = false
+	@State private var showNotifications = false
 
 	private struct AppFilterChip: Identifiable {
 		let id: String
@@ -2182,9 +2577,11 @@ struct RoomAppsView: View {
 						.font(.system(size: 34, weight: .bold))
 						.foregroundStyle(.white)
 					Spacer()
-					RoomAppIconSettingsButton {
-						showSettings = true
-					}
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
 				}
 				.padding(.horizontal)
 
@@ -2262,6 +2659,9 @@ struct RoomAppsView: View {
 		.sheet(item: $selectedApp) { app in
 			RoomAppDetailView(app: app, viewModel: viewModel)
 		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
+		}
 		.sheet(isPresented: $showSettings) {
 			TabEnum.view(for: .settings)
 		}
@@ -2273,6 +2673,7 @@ struct RoomGamesView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@State private var selectedApp: RoomStoreApp? = nil
 	@State private var showSettings = false
+	@State private var showNotifications = false
 
 	var body: some View {
 		ScrollView(showsIndicators: false) {
@@ -2282,9 +2683,11 @@ struct RoomGamesView: View {
 						.font(.system(size: 34, weight: .bold))
 						.foregroundStyle(.white)
 					Spacer()
-					RoomAppIconSettingsButton {
-						showSettings = true
-					}
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
 				}
 				.padding(.horizontal)
 
@@ -2338,6 +2741,9 @@ struct RoomGamesView: View {
 		.environment(\.layoutDirection, .rightToLeft)
 		.sheet(item: $selectedApp) { app in
 			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
 		}
 		.sheet(isPresented: $showSettings) {
 			TabEnum.view(for: .settings)
@@ -2410,6 +2816,7 @@ struct RoomSearchView: View {
 	@State private var selectedCategory: String? = nil
 	@State private var selectedApp: RoomStoreApp? = nil
 	@State private var showSettings = false
+	@State private var showNotifications = false
 
 	private struct BrowseCat: Identifiable {
 		let id = UUID()
@@ -2451,9 +2858,11 @@ struct RoomSearchView: View {
 						.font(.system(size: 34, weight: .bold))
 						.foregroundStyle(.white)
 					Spacer()
-					RoomAppIconSettingsButton {
-						showSettings = true
-					}
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
 				}
 				.padding(.horizontal)
 
@@ -2606,6 +3015,9 @@ struct RoomSearchView: View {
 		.environment(\.layoutDirection, .rightToLeft)
 		.sheet(item: $selectedApp) { app in
 			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
 		}
 		.sheet(isPresented: $showSettings) {
 			TabEnum.view(for: .settings)
