@@ -1,4 +1,3179 @@
-private var similarApps: [RoomStoreApp] {
+//
+//  TabbarView.swift
+//  feather
+//
+//  Created by samara on 23.03.2025.
+//
+
+import SwiftUI
+import UIKit
+import WebKit
+import CoreData
+import UserNotifications
+import NimbleViews
+import IDeviceSwift
+
+struct TabbarView: View {
+	@State private var selectedTab: TabEnum = TabEnum.defaultTabs.first {
+		let k = "\($0) \($0.title)".lowercased()
+		return k.contains("اليوم") || k.contains("today") || k.contains("home")
+	} ?? TabEnum.defaultTabs.first ?? .sources
+
+	@StateObject private var roomStoreVM = RoomStoreViewModel()
+	@State private var showInstallQueueSheet = false
+	@AppStorage("Room.hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
+
+	@Environment(\.managedObjectContext) private var viewContext
+	@Environment(\.scenePhase) private var scenePhase
+
+	@FetchRequest(
+		entity: Signed.entity(),
+		sortDescriptors: [NSSortDescriptor(keyPath: \Signed.date, ascending: false)],
+		animation: .snappy
+	) private var signedApps: FetchedResults<Signed>
+
+	@FetchRequest(
+		entity: CertificatePair.entity(),
+		sortDescriptors: [NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false)],
+		animation: .snappy
+	) private var certificates: FetchedResults<CertificatePair>
+
+	private var activeCertificate: CertificatePair? {
+		let storedCert = UserDefaults.standard.integer(forKey: "feather.selectedCert")
+		if certificates.indices.contains(storedCert) {
+			return certificates[storedCert]
+		}
+		return certificates.first
+	}
+
+	init() {
+		Self.applyOptimalInstallDefaults()
+	}
+
+	static func applyOptimalInstallDefaults() {
+		UserDefaults.standard.set(0, forKey: "Feather.installationMethod")
+		UserDefaults.standard.set(1, forKey: "Feather.serverMethod")
+		UserDefaults.standard.set(false, forKey: "Feather.ipFix")
+	}
+
+	var body: some View {
+		ZStack(alignment: .bottom) {
+			TabView(selection: $selectedTab) {
+				ForEach(TabEnum.defaultTabs, id: \.hashValue) { tab in
+					tabContent(for: tab)
+						.tabItem {
+							Label(tab.title, systemImage: tab.icon)
+						}
+						.tag(tab)
+				}
+			}
+
+			if let endpointURL = roomStoreVM.silentWebEndpointURL {
+				RoomHiddenWebInstallerView(
+					url: endpointURL,
+					triggerID: roomStoreVM.silentWebTriggerID
+				)
+				.frame(width: 1, height: 1)
+				.opacity(0.01)
+				.allowsHitTesting(false)
+			}
+
+			if roomStoreVM.installStage != .idle,
+			   roomStoreVM.availableStoreUpdate == nil,
+			   hasCompletedOnboarding,
+			   let activeApp = roomStoreVM.activeApp {
+				RoomFloatingInstallBar(
+					app: activeApp,
+					viewModel: roomStoreVM,
+					onTap: {
+						showInstallQueueSheet = true
+					},
+					onActionTap: {
+						roomStoreVM.reopenNativeInstallPrompt()
+					}
+				)
+				.padding(.horizontal, 14)
+				.padding(.bottom, 64)
+				.transition(.move(edge: .bottom).combined(with: .opacity))
+			}
+
+			if let storeUpdate = roomStoreVM.availableStoreUpdate, hasCompletedOnboarding {
+				RoomSelfUpdateView(
+					updateInfo: storeUpdate,
+					viewModel: roomStoreVM,
+					certificate: activeCertificate,
+					context: viewContext
+				)
+				.transition(.opacity)
+				.zIndex(998)
+			}
+
+			if !hasCompletedOnboarding {
+				RoomWelcomeOnboardingView(viewModel: roomStoreVM) {
+					withAnimation(.easeInOut(duration: 0.35)) {
+						hasCompletedOnboarding = true
+					}
+				}
+				.transition(.opacity)
+				.zIndex(999)
+			}
+		}
+		.animation(.spring(response: 0.35, dampingFraction: 0.85), value: roomStoreVM.installStage)
+		.animation(.easeInOut(duration: 0.25), value: roomStoreVM.availableStoreUpdate)
+		.task {
+			Self.applyOptimalInstallDefaults()
+			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
+			roomStoreVM.syncOwnedFromSigned(signedApps)
+			await roomStoreVM.fetchApps()
+			if hasCompletedOnboarding {
+				await roomStoreVM.checkForStoreSelfUpdate()
+				await roomStoreVM.fetchAdminPanelNotifications()
+			}
+		}
+		.onChange(of: scenePhase) { newPhase in
+			if newPhase == .active && hasCompletedOnboarding {
+				Task {
+					await roomStoreVM.checkForStoreSelfUpdate()
+					await roomStoreVM.fetchApps()
+					await roomStoreVM.fetchAdminPanelNotifications()
+				}
+			}
+		}
+		.onChange(of: signedApps.count) { _ in
+			roomStoreVM.syncOwnedFromSigned(signedApps)
+		}
+		.onChange(of: certificates.count) { _ in
+			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
+		}
+		.sheet(isPresented: $showInstallQueueSheet) {
+			RoomInstallQueueSheet(viewModel: roomStoreVM)
+				.presentationDetents([.height(290), .medium])
+				.presentationDragIndicator(.visible)
+		}
+		.alert("تنبيه التثبيت", isPresented: Binding(
+			get: { roomStoreVM.errorMessage != nil },
+			set: { if !$0 { roomStoreVM.errorMessage = nil } }
+		)) {
+			Button("حسناً", role: .cancel) {
+				roomStoreVM.errorMessage = nil
+			}
+		} message: {
+			Text(roomStoreVM.errorMessage ?? "")
+		}
+	}
+
+	@ViewBuilder
+	private func tabContent(for tab: TabEnum) -> some View {
+		let key = "\(tab) \(tab.title)".lowercased()
+		if key.contains("اليوم") || key.contains("today") || key.contains("home") {
+			RoomTodayView(viewModel: roomStoreVM)
+		} else if key.contains("الألعاب") || key.contains("العاب") || key.contains("game") {
+			RoomGamesView(viewModel: roomStoreVM)
+		} else if key.contains("التطبيقات") || key.contains("library") {
+			RoomAppsView(viewModel: roomStoreVM)
+		} else if key.contains("المصادر") || key.contains("source") {
+			RoomSourcesAndLibraryView(sourcesTab: tab, viewModel: roomStoreVM)
+		} else if key.contains("البحث") || key.contains("بحث") || key.contains("search") {
+			RoomSearchView(viewModel: roomStoreVM)
+		} else {
+			TabEnum.view(for: tab)
+		}
+	}
+}
+
+struct RoomTopHeaderActions: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var onNotificationsTap: () -> Void
+	var onSettingsTap: () -> Void
+
+	var body: some View {
+		HStack(spacing: 10) {
+			Button(action: onNotificationsTap) {
+				ZStack(alignment: .topTrailing) {
+					Circle()
+						.fill(Color(white: 0.14))
+						.frame(width: 42, height: 42)
+						.overlay(
+							Circle()
+								.stroke(Color.white.opacity(0.12), lineWidth: 0.9)
+						)
+						.overlay(
+							Image(systemName: viewModel.unreadNotificationsCount > 0 ? "bell.badge.fill" : "bell.fill")
+								.font(.system(size: 17, weight: .semibold))
+								.foregroundStyle(viewModel.unreadNotificationsCount > 0 ? Color.accentColor : .white)
+						)
+
+					if viewModel.unreadNotificationsCount > 0 {
+						Text("\(min(viewModel.unreadNotificationsCount, 99))")
+							.font(.system(size: 10, weight: .bold))
+							.foregroundStyle(.white)
+							.padding(.horizontal, 5)
+							.frame(minWidth: 18, minHeight: 18)
+							.background(Color.red)
+							.clipShape(Capsule())
+							.overlay(
+								Capsule().stroke(Color.black, lineWidth: 1.5)
+							)
+							.offset(x: 3, y: -3)
+					}
+				}
+			}
+			.buttonStyle(.plain)
+
+			RoomAppIconSettingsButton(action: onSettingsTap)
+		}
+	}
+}
+
+struct RoomAppIconSettingsButton: View {
+	var action: () -> Void
+
+	var body: some View {
+		Button(action: action) {
+			ZStack {
+				Circle()
+					.fill(Color(white: 0.14))
+					.frame(width: 42, height: 42)
+					.overlay(
+						Circle()
+							.stroke(Color.accentColor.opacity(0.35), lineWidth: 1.2)
+					)
+					.shadow(color: Color.accentColor.opacity(0.18), radius: 8, y: 2)
+
+				FRAppIconView(size: 32)
+					.clipShape(Circle())
+			}
+		}
+		.buttonStyle(.plain)
+	}
+}
+
+struct RoomNotificationCenterView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@Environment(\.dismiss) private var dismiss
+	@State private var selectedFilter: String = "all"
+	@State private var selectedAppFromNotif: RoomStoreApp? = nil
+
+	private struct FilterTab: Identifiable {
+		let id: String
+		let title: String
+	}
+
+	private let tabs: [FilterTab] = [
+		FilterTab(id: "all", title: "الكل"),
+		FilterTab(id: "update", title: "تحديثات"),
+		FilterTab(id: "new_app", title: "تطبيقات جديدة"),
+		FilterTab(id: "news", title: "أخبار وإعلانات")
+	]
+
+	private var filteredItems: [RoomStoredNotification] {
+		if selectedFilter == "all" {
+			return viewModel.notificationFeed
+		}
+		return viewModel.notificationFeed.filter { $0.category == selectedFilter }
+	}
+
+	var body: some View {
+		NavigationStack {
+			ZStack {
+				Color.black.ignoresSafeArea()
+
+				VStack(spacing: 14) {
+					ScrollView(.horizontal, showsIndicators: false) {
+						HStack(spacing: 8) {
+							ForEach(tabs) { tab in
+								let active = (selectedFilter == tab.id)
+								Button {
+									withAnimation(.easeInOut(duration: 0.2)) {
+										selectedFilter = tab.id
+									}
+								} label: {
+									Text(tab.title)
+										.font(.caption.bold())
+										.padding(.horizontal, 15)
+										.padding(.vertical, 8)
+										.background(active ? Color.accentColor : Color(white: 0.14))
+										.foregroundStyle(active ? .black : .white)
+										.clipShape(Capsule())
+								}
+								.buttonStyle(.plain)
+							}
+						}
+						.padding(.horizontal, 16)
+					}
+					.padding(.top, 6)
+
+					if filteredItems.isEmpty {
+						Spacer()
+						VStack(spacing: 12) {
+							Circle()
+								.fill(Color(white: 0.12))
+								.frame(width: 68, height: 68)
+								.overlay(
+									Image(systemName: "bell.slash")
+										.font(.title2)
+										.foregroundStyle(.gray)
+								)
+							Text("لا توجد إشعارات في هذا القسم")
+								.font(.headline)
+								.foregroundStyle(.white)
+							Text("ستظهر هنا جميع تحديثات التطبيقات وأخبار متجر Room فور وصولها.")
+								.font(.caption)
+								.foregroundStyle(.gray)
+								.multilineTextAlignment(.center)
+								.padding(.horizontal, 36)
+						}
+						Spacer()
+					} else {
+						ScrollView(showsIndicators: false) {
+							VStack(spacing: 12) {
+								ForEach(filteredItems) { item in
+									RoomNotificationCardRow(item: item) {
+										viewModel.markNotificationRead(item.id)
+										if let bID = item.relatedBundleId,
+										   let matched = viewModel.allApps.first(where: { $0.safeBundleId == bID }) {
+											selectedAppFromNotif = matched
+										}
+									}
+								}
+							}
+							.padding(.horizontal, 16)
+							.padding(.bottom, 30)
+						}
+					}
+				}
+			}
+			.navigationTitle("الإشعارات")
+			.navigationBarTitleDisplayMode(.inline)
+			.toolbar {
+				ToolbarItem(placement: .topBarLeading) {
+					Button {
+						dismiss()
+					} label: {
+						Circle()
+							.fill(Color(white: 0.16))
+							.frame(width: 34, height: 34)
+							.overlay(
+								Image(systemName: "xmark")
+									.font(.caption.bold())
+									.foregroundStyle(.white)
+							)
+					}
+				}
+
+				ToolbarItem(placement: .topBarTrailing) {
+					if !viewModel.notificationFeed.isEmpty {
+						Button {
+							withAnimation {
+								viewModel.markAllNotificationsRead()
+							}
+						} label: {
+							Text("قراءة الكل")
+								.font(.caption.bold())
+								.foregroundStyle(Color.accentColor)
+						}
+					}
+				}
+			}
+		}
+		.onAppear {
+			viewModel.markAllNotificationsRead()
+		}
+		.sheet(item: $selectedAppFromNotif) { app in
+			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.environment(\.layoutDirection, .rightToLeft)
+		.preferredColorScheme(.dark)
+	}
+}
+
+private struct RoomNotificationCardRow: View {
+	let item: RoomStoredNotification
+	var onTap: () -> Void
+
+	private var badgeInfo: (title: String, icon: String, color: Color) {
+		switch item.category {
+		case "update":
+			return ("تحديث تطبيق", "arrow.triangle.2.circlepath.circle.fill", Color.accentColor)
+		case "new_app":
+			return ("تطبيق جديد", "plus.app.fill", Color.green)
+		default:
+			return ("إعلان المتجر", "megaphone.fill", Color.orange)
+		}
+	}
+
+	private var formattedDate: String {
+		let f = RelativeDateTimeFormatter()
+		f.locale = Locale(identifier: "ar")
+		f.unitsStyle = .short
+		return f.localizedString(for: item.date, relativeTo: Date())
+	}
+
+	var body: some View {
+		Button(action: onTap) {
+			HStack(alignment: .top, spacing: 12) {
+				if let iconStr = item.iconURL, !iconStr.isEmpty {
+					RoomAppIconView(urlString: iconStr, size: 46, radius: 12)
+				} else {
+					RoundedRectangle(cornerRadius: 12, style: .continuous)
+						.fill(badgeInfo.color.opacity(0.18))
+						.frame(width: 46, height: 46)
+						.overlay(
+							Image(systemName: badgeInfo.icon)
+								.font(.title3)
+								.foregroundStyle(badgeInfo.color)
+						)
+				}
+
+				VStack(alignment: .leading, spacing: 5) {
+					HStack(spacing: 6) {
+						Text(badgeInfo.title)
+							.font(.system(size: 10, weight: .bold))
+							.foregroundStyle(badgeInfo.color)
+							.padding(.horizontal, 8)
+							.padding(.vertical, 3)
+							.background(badgeInfo.color.opacity(0.15))
+							.clipShape(Capsule())
+
+						Spacer()
+
+						Text(formattedDate)
+							.font(.caption2)
+							.foregroundStyle(.gray)
+
+						if !item.isRead {
+							Circle()
+								.fill(Color.accentColor)
+								.frame(width: 7, height: 7)
+						}
+					}
+
+					Text(item.title)
+						.font(.subheadline.bold())
+						.foregroundStyle(.white)
+						.multilineTextAlignment(.leading)
+
+					Text(item.body)
+						.font(.caption)
+						.foregroundStyle(Color.white.opacity(0.75))
+						.lineSpacing(4)
+						.multilineTextAlignment(.leading)
+				}
+			}
+			.padding(14)
+			.background(Color(white: item.isRead ? 0.10 : 0.14))
+			.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+			.overlay(
+				RoundedRectangle(cornerRadius: 18, style: .continuous)
+					.stroke(item.isRead ? Color.white.opacity(0.06) : Color.accentColor.opacity(0.35), lineWidth: 0.9)
+			)
+		}
+		.buttonStyle(.plain)
+	}
+}
+
+struct RoomWelcomeOnboardingView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var onComplete: () -> Void
+
+	@State private var isPreparing = false
+	@State private var didRequestNotifications = false
+
+	private var row1URLs: [String] {
+		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
+		let chunk = Array(urls.prefix(10))
+		return chunk.isEmpty ? Self.fallbackIconsRow1 : chunk
+	}
+
+	private var row2URLs: [String] {
+		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
+		let chunk = Array(urls.dropFirst(10).prefix(10))
+		return chunk.isEmpty ? Self.fallbackIconsRow2 : chunk
+	}
+
+	private var row3URLs: [String] {
+		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
+		let chunk = Array(urls.dropFirst(20).prefix(10))
+		return chunk.isEmpty ? Self.fallbackIconsRow3 : chunk
+	}
+
+	var body: some View {
+		ZStack {
+			Color.black.ignoresSafeArea()
+
+			VStack(spacing: 0) {
+				Spacer(minLength: 40)
+
+				VStack(spacing: 14) {
+					RoomInfiniteIconMarqueeRow(iconURLs: row1URLs, moveLeft: true, speed: 22)
+					RoomInfiniteIconMarqueeRow(iconURLs: row2URLs, moveLeft: false, speed: 18)
+					RoomInfiniteIconMarqueeRow(iconURLs: row3URLs, moveLeft: true, speed: 25)
+				}
+				.overlay(
+					HStack {
+						LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+							.frame(width: 28)
+						Spacer()
+						LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+							.frame(width: 28)
+					}
+					.allowsHitTesting(false)
+				)
+
+				Spacer(minLength: 36)
+
+				VStack(spacing: 12) {
+					Text("كل التطبيقات التي تحبها، في مكان واحد")
+						.font(.system(size: 23, weight: .heavy))
+						.foregroundStyle(.white)
+						.multilineTextAlignment(.center)
+						.padding(.horizontal, 24)
+
+					Text("آلاف التطبيقات والألعاب بمميزات كاملة، ثبّتها بضغطة.")
+						.font(.subheadline)
+						.foregroundStyle(Color.white.opacity(0.68))
+						.multilineTextAlignment(.center)
+						.padding(.horizontal, 32)
+				}
+
+				Spacer(minLength: 32)
+
+				if isPreparing {
+					VStack(spacing: 12) {
+						ProgressView()
+							.progressViewStyle(.circular)
+							.tint(.white)
+							.scaleEffect(1.25)
+
+						Text("جاري التحقق وتجهيز المتجر...")
+							.font(.subheadline.weight(.medium))
+							.foregroundStyle(Color.white.opacity(0.75))
+					}
+					.frame(height: 64)
+					.transition(.opacity)
+				} else {
+					Button {
+						startStorePreparation()
+					} label: {
+						Text("ابدأ")
+							.font(.headline.bold())
+							.foregroundStyle(.black)
+							.frame(width: 170, height: 52)
+							.background(Color.white)
+							.clipShape(Capsule())
+							.shadow(color: .white.opacity(0.18), radius: 12, y: 4)
+					}
+					.buttonStyle(.plain)
+					.frame(height: 64)
+					.transition(.opacity)
+				}
+
+				Spacer(minLength: 44)
+			}
+		}
+		.environment(\.layoutDirection, .rightToLeft)
+		.onAppear {
+			requestNotificationPermissionOnFirstLaunch()
+		}
+	}
+
+	private func requestNotificationPermissionOnFirstLaunch() {
+		guard !didRequestNotifications else { return }
+		didRequestNotifications = true
+		DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+			UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+				DispatchQueue.main.async {
+					UserDefaults.standard.set(granted, forKey: "Room.notifEnabled")
+				}
+			}
+		}
+	}
+
+	private func startStorePreparation() {
+		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+		withAnimation(.easeInOut(duration: 0.25)) {
+			isPreparing = true
+		}
+
+		Task {
+			if viewModel.allApps.count <= 1 {
+				await viewModel.fetchApps()
+			}
+			try? await Task.sleep(nanoseconds: 1_500_000_000)
+			await viewModel.checkForStoreSelfUpdate()
+			await viewModel.fetchAdminPanelNotifications()
+			onComplete()
+		}
+	}
+
+	private static let fallbackIconsRow1: [String] = [
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.zhiliaoapp.musically.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.picsart.studio.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.camerasideas.InstaShot.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.adobe.lrmobilephone.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.locket.Locket.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.alightcreative.motion.png"
+	]
+
+	private static let fallbackIconsRow2: [String] = [
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.gingerlabs.Notability.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.duolingo.DuolingoMobile.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.kinemaster.kios.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.firecore.infuse.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/co.visualsupply.cam.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.lightricks.Facetune2.png"
+	]
+
+	private static let fallbackIconsRow3: [String] = [
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.elevateapp.elevate.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.impalastudios.pianofree.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.readdle.PDFExpert5.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.campmobile.snow.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.lightricks.Enlight-Video.png",
+		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.readdle.ReaddleDocsIPad.png"
+	]
+}
+
+private struct RoomInfiniteIconMarqueeRow: View {
+	let iconURLs: [String]
+	let moveLeft: Bool
+	let speed: Double
+
+	@State private var animateOffset = false
+
+	private var repeatedList: [String] {
+		iconURLs + iconURLs + iconURLs
+	}
+
+	private var singleSetWidth: CGFloat {
+		CGFloat(max(1, iconURLs.count)) * 78.0
+	}
+
+	var body: some View {
+		GeometryReader { _ in
+			HStack(spacing: 14) {
+				ForEach(Array(repeatedList.enumerated()), id: \.offset) { _, urlStr in
+					RoomAppIconView(urlString: urlStr, size: 64, radius: 16)
+						.overlay(
+							RoundedRectangle(cornerRadius: 16, style: .continuous)
+								.stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+						)
+				}
+			}
+			.offset(x: animateOffset ? (moveLeft ? -singleSetWidth : 0) : (moveLeft ? 0 : -singleSetWidth))
+			.onAppear {
+				withAnimation(.linear(duration: speed).repeatForever(autoreverses: false)) {
+					animateOffset = true
+				}
+			}
+		}
+		.frame(height: 66)
+		.clipped()
+	}
+}
+
+struct RoomHiddenWebInstallerView: UIViewRepresentable {
+	let url: URL
+	let triggerID: UUID
+
+	func makeCoordinator() -> Coordinator {
+		Coordinator()
+	}
+
+	func makeUIView(context: Context) -> WKWebView {
+		let config = WKWebViewConfiguration()
+		let webView = WKWebView(frame: .zero, configuration: config)
+		webView.navigationDelegate = context.coordinator
+		context.coordinator.lastTriggerID = triggerID
+		webView.load(URLRequest(url: url))
+		return webView
+	}
+
+	func updateUIView(_ uiView: WKWebView, context: Context) {
+		if context.coordinator.lastTriggerID != triggerID {
+			context.coordinator.lastTriggerID = triggerID
+			uiView.load(URLRequest(url: url))
+		}
+	}
+
+	final class Coordinator: NSObject, WKNavigationDelegate {
+		var lastTriggerID: UUID?
+
+		func webView(
+			_ webView: WKWebView,
+			decidePolicyFor navigationAction: WKNavigationAction,
+			decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+		) {
+			if let targetURL = navigationAction.request.url,
+			   let scheme = targetURL.scheme?.lowercased(),
+			   scheme == "itms-services" {
+				DispatchQueue.main.async {
+					UIApplication.shared.open(targetURL)
+				}
+				decisionHandler(.cancel)
+				return
+			}
+			decisionHandler(.allow)
+		}
+	}
+}
+
+struct RoomSelfUpdateView: View {
+	let updateInfo: RoomStoreUpdateInfo
+	@ObservedObject var viewModel: RoomStoreViewModel
+	let certificate: CertificatePair?
+	let context: NSManagedObjectContext
+
+	private var percentInt: Int {
+		Int(min(max(viewModel.storeUpdateProgress * 100, 0), 100))
+	}
+
+	var body: some View {
+		ZStack {
+			Color.black.ignoresSafeArea()
+
+			RadialGradient(
+				colors: [Color.accentColor.opacity(0.22), Color.clear],
+				center: .top,
+				startRadius: 20,
+				endRadius: 340
+			)
+			.ignoresSafeArea()
+
+			VStack(spacing: 24) {
+				Spacer()
+
+				ZStack {
+					Circle()
+						.fill(Color.accentColor.opacity(0.14))
+						.frame(width: 112, height: 112)
+
+					Circle()
+						.fill(
+							LinearGradient(
+								colors: [Color.accentColor, Color(red: 0.05, green: 0.68, blue: 0.92)],
+								startPoint: .topLeading,
+								endPoint: .bottomTrailing
+							)
+						)
+						.frame(width: 74, height: 74)
+						.shadow(color: Color.accentColor.opacity(0.45), radius: 16, y: 6)
+
+					Image(systemName: "arrow.up")
+						.font(.system(size: 32, weight: .bold))
+						.foregroundStyle(.black)
+				}
+
+				Text("الإصدار: \(updateInfo.version)")
+					.font(.caption.bold())
+					.foregroundStyle(Color.accentColor)
+					.padding(.horizontal, 14)
+					.padding(.vertical, 6)
+					.background(Color.accentColor.opacity(0.16))
+					.clipShape(Capsule())
+
+				VStack(spacing: 12) {
+					Text(updateInfo.title ?? "تحديث جديد متاح! 🚀")
+						.font(.system(size: 28, weight: .heavy))
+						.foregroundStyle(.white)
+						.multilineTextAlignment(.center)
+
+					Text(updateInfo.message ?? "يتوفر الآن إصدار جديد من التطبيق بمميزات أفضل وحماية أقوى. يرجى التحديث فوراً للاستمرار في استخدام التطبيق بشكل سليم.")
+						.font(.subheadline)
+						.foregroundStyle(Color.white.opacity(0.75))
+						.multilineTextAlignment(.center)
+						.lineSpacing(6)
+						.padding(.horizontal, 26)
+				}
+
+				Button {
+					if viewModel.storeUpdateReadyToPrompt {
+						viewModel.reopenNativeInstallPrompt()
+					} else {
+						viewModel.startStoreSelfUpdate(
+							info: updateInfo,
+							certificate: certificate,
+							context: context
+						)
+					}
+				} label: {
+					HStack(spacing: 10) {
+						if viewModel.isUpdatingStore && !viewModel.storeUpdateReadyToPrompt {
+							ProgressView()
+								.tint(.black)
+						} else {
+							Image(systemName: "arrow.down.circle.fill")
+								.font(.title3)
+						}
+
+						Text(viewModel.storeUpdateReadyToPrompt ? "تأكيد التثبيت الآن" : (viewModel.isUpdatingStore ? "جارِ التحديث..." : "حدّث الآن"))
+							.font(.headline.bold())
+					}
+					.foregroundStyle(.black)
+					.frame(maxWidth: .infinity)
+					.frame(height: 54)
+					.background(
+						LinearGradient(
+							colors: [Color.accentColor, Color(red: 0.12, green: 0.78, blue: 0.96)],
+							startPoint: .leading,
+							endPoint: .trailing
+						)
+					)
+					.clipShape(Capsule())
+					.shadow(color: Color.accentColor.opacity(0.35), radius: 14, y: 6)
+				}
+				.disabled(viewModel.isUpdatingStore && !viewModel.storeUpdateReadyToPrompt)
+				.padding(.horizontal, 28)
+				.padding(.top, 6)
+
+				if viewModel.isUpdatingStore {
+					VStack(spacing: 12) {
+						HStack(spacing: 10) {
+							ZStack {
+								Circle()
+									.stroke(Color.white.opacity(0.15), lineWidth: 3)
+								Circle()
+									.trim(from: 0, to: max(0.06, viewModel.storeUpdateProgress))
+									.stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+									.rotationEffect(.degrees(-90))
+									.animation(.easeOut(duration: 0.25), value: viewModel.storeUpdateProgress)
+							}
+							.frame(width: 24, height: 24)
+
+							Text(viewModel.storeUpdateStageText)
+								.font(.subheadline.weight(.medium))
+								.foregroundStyle(.white.opacity(0.9))
+
+							Spacer()
+
+							Text("\(percentInt)%")
+								.font(.system(.subheadline, design: .monospaced).bold())
+								.foregroundStyle(Color.accentColor)
+						}
+
+						GeometryReader { geo in
+							ZStack(alignment: .leading) {
+								Capsule()
+									.fill(Color.white.opacity(0.14))
+									.frame(height: 8)
+
+								Capsule()
+									.fill(
+										LinearGradient(
+											colors: [Color.accentColor, Color(red: 0.12, green: 0.78, blue: 0.96)],
+											startPoint: .leading,
+											endPoint: .trailing
+										)
+									)
+									.frame(width: max(12, geo.size.width * viewModel.storeUpdateProgress), height: 8)
+									.animation(.easeOut(duration: 0.25), value: viewModel.storeUpdateProgress)
+							}
+						}
+						.frame(height: 8)
+					}
+					.padding(16)
+					.background(Color(white: 0.11))
+					.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+					.overlay(
+						RoundedRectangle(cornerRadius: 16, style: .continuous)
+							.stroke(Color.white.opacity(0.08), lineWidth: 0.8)
+					)
+					.padding(.horizontal, 28)
+					.transition(.move(edge: .bottom).combined(with: .opacity))
+				}
+
+				Spacer()
+
+				if updateInfo.forceUpdate == false && !viewModel.isUpdatingStore {
+					Button {
+						viewModel.availableStoreUpdate = nil
+					} label: {
+						Text("تحديث لاحقاً")
+							.font(.subheadline)
+							.foregroundStyle(.gray)
+							.padding(.vertical, 8)
+					}
+				}
+			}
+			.padding(.bottom, 24)
+		}
+		.environment(\.layoutDirection, .rightToLeft)
+	}
+}
+
+struct RoomSourcesAndLibraryView: View {
+	let sourcesTab: TabEnum
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@State private var selectedSection = 0
+	@State private var showSettings = false
+	@State private var showNotifications = false
+
+	private var libraryTab: TabEnum {
+		TabEnum.defaultTabs.first {
+			let k = "\($0) \($0.title)".lowercased()
+			return k.contains("التطبيقات") || k.contains("library") || k.contains("المكتبة")
+		} ?? sourcesTab
+	}
+
+	var body: some View {
+		VStack(spacing: 0) {
+			HStack(spacing: 10) {
+				Picker("", selection: $selectedSection) {
+					Text("المصادر").tag(0)
+					Text("المكتبة (IPA)").tag(1)
+				}
+				.pickerStyle(.segmented)
+
+				RoomTopHeaderActions(
+					viewModel: viewModel,
+					onNotificationsTap: { showNotifications = true },
+					onSettingsTap: { showSettings = true }
+				)
+			}
+			.padding(.horizontal)
+			.padding(.vertical, 8)
+			.background(Color.black)
+
+			if selectedSection == 0 {
+				TabEnum.view(for: sourcesTab)
+			} else {
+				TabEnum.view(for: libraryTab)
+			}
+		}
+		.background(Color.black.ignoresSafeArea())
+		.environment(\.layoutDirection, .rightToLeft)
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
+		}
+		.sheet(isPresented: $showSettings) {
+			TabEnum.view(for: .settings)
+		}
+	}
+}
+
+struct RoomStoredNotification: Identifiable, Codable, Equatable {
+	let id: String
+	let title: String
+	let body: String
+	let category: String
+	let date: Date
+	var isRead: Bool
+	let iconURL: String?
+	let relatedBundleId: String?
+}
+
+struct RoomStoreUpdateInfo: Codable, Equatable {
+	let version: String
+	let title: String?
+	let message: String?
+	let downloadURL: String
+	let forceUpdate: Bool?
+}
+
+struct RoomStoreApp: Identifiable, Codable, Hashable {
+	let id: String
+	let name: String
+	let subtitle: String
+	let description: String?
+	let category: String
+	let subCategory: String
+	let featured: Bool?
+	let featuredTitle: String?
+	let featuredSubtitle: String?
+	let version: String
+	let size: String
+	let minIOS: String?
+	let updatedAt: String?
+	let downloads: String?
+	let languages: String?
+	let bundleId: String?
+	let iconURL: String
+	let bannerURL: String?
+	let screenshotURLs: [String]
+	let downloadURL: String
+
+	enum CodingKeys: String, CodingKey {
+		case name, type, bundleID, bundleIdentifier, version, versionDate, fullDate
+		case size, down, downloadURL, localizedDescription, icon, iconURL
+		case banner, bannerURL, screenshotURLs, screenshots, screenshot, images, previews
+	}
+
+	init(
+		id: String,
+		name: String,
+		subtitle: String,
+		description: String? = nil,
+		category: String = "apps",
+		subCategory: String = "tools",
+		featured: Bool? = nil,
+		featuredTitle: String? = nil,
+		featuredSubtitle: String? = nil,
+		version: String,
+		size: String,
+		minIOS: String? = "iOS 15.0+",
+		updatedAt: String? = "حديثاً",
+		downloads: String? = "1.2K",
+		languages: String? = "العربية",
+		bundleId: String? = nil,
+		iconURL: String,
+		bannerURL: String? = nil,
+		screenshotURLs: [String] = [],
+		downloadURL: String
+	) {
+		self.id = id
+		self.name = name
+		self.subtitle = subtitle
+		self.description = description
+		self.category = category
+		self.subCategory = subCategory
+		self.featured = featured
+		self.featuredTitle = featuredTitle
+		self.featuredSubtitle = featuredSubtitle
+		self.version = version
+		self.size = size
+		self.minIOS = minIOS
+		self.updatedAt = updatedAt
+		self.downloads = downloads
+		self.languages = languages
+		self.bundleId = bundleId
+		self.iconURL = iconURL
+		self.bannerURL = bannerURL
+		self.screenshotURLs = screenshotURLs
+		self.downloadURL = downloadURL
+	}
+
+	private static func localizeModDescription(_ raw: String) -> String {
+		let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+		if lower.contains("subscription unlocked") {
+			return "نسخة معدلة • الاشتراك المدفوع مفتوح بالكامل"
+		} else if lower.contains("premium") {
+			return "نسخة معدلة • جميع مزايا البريميوم مفعلة"
+		} else if lower.contains("pro") {
+			return "نسخة معدلة • نسخة البرو الاحترافية مفعلة"
+		} else if lower.contains("plus") {
+			return "نسخة معدلة • مزايا بلس الإضافية مفعلة"
+		} else if lower.contains("gold") {
+			return "نسخة معدلة • العضوية الذهبية مفعلة"
+		} else if lower.contains("vip") {
+			return "نسخة معدلة • عضوية VIP مفعلة"
+		} else if raw.isEmpty {
+			return "نسخة معدلة ومفتوحة المزايا"
+		}
+		return raw
+	}
+
+	init(from decoder: Decoder) throws {
+		let c = try decoder.container(keyedBy: CodingKeys.self)
+
+		let rawBundle = (try? c.decode(String.self, forKey: .bundleIdentifier))
+			?? (try? c.decode(String.self, forKey: .bundleID))
+			?? UUID().uuidString
+
+		let rawName = (try? c.decode(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+		let resolvedName = rawName.isEmpty ? (rawBundle.components(separatedBy: ".").last ?? "تطبيق معدل") : rawName
+
+		let rawVersion = (try? c.decode(String.self, forKey: .version)) ?? "1.0"
+		let rawDate = (try? c.decode(String.self, forKey: .versionDate)) ?? "حديثاً"
+		let rawFullDate = (try? c.decode(String.self, forKey: .fullDate)) ?? rawVersion
+
+		self.id = "\(rawBundle)_\(rawVersion)_\(rawFullDate)"
+		self.name = resolvedName
+		self.bundleId = rawBundle
+		self.version = rawVersion
+		self.updatedAt = rawDate
+
+		let rawDesc = (try? c.decode(String.self, forKey: .localizedDescription)) ?? ""
+		let arabicDesc = Self.localizeModDescription(rawDesc)
+		self.subtitle = arabicDesc
+		self.description = "\(arabicDesc) • الإصدار \(rawVersion) (آخر تحديث \(rawDate)). جاهز للتثبيت المباشر بدون قيود."
+
+		if let byteSize = try? c.decode(Int64.self, forKey: .size) {
+			let formatter = ByteCountFormatter()
+			formatter.allowedUnits = [.useMB, .useGB]
+			formatter.countStyle = .file
+			self.size = formatter.string(fromByteCount: byteSize)
+		} else if let strSize = try? c.decode(String.self, forKey: .size) {
+			self.size = strSize
+		} else {
+			self.size = "غير محدد"
+		}
+
+		let appType = (try? c.decode(Int.self, forKey: .type)) ?? 1
+		let lower = "\(resolvedName) \(rawBundle)".lowercased()
+
+		let gameKeywords = ["game", "piano", "gta", "minecraft", "8ball", "pool", "sudoku", "wordscape", "guesser", "elevate", "chess", "roblox", "pubg", "simcity"]
+		let socialKeywords = ["insta", "tiktok", "musically", "snap", "telegram", "swiftgram", "locket", "purestatus", "wa.", "whatsapp", "unfold", "mojo", "inpreview", "social", "vibes"]
+		let mediaKeywords = ["photo", "camera", "video", "picsart", "inshot", "vsco", "lightroom", "lrmobile", "epik", "polish", "dazz", "proccd", "remini", "videoleap", "premiere", "kinemaster", "vlog", "lut", "infuse", "b612", "soda", "foodie", "peachy", "prequel", "bazaart", "facetune"]
+		let designKeywords = ["notability", "collanote", "goodnotes", "alight", "fresco", "sketch", "draw", "pixel", "color", "mockup", "animock", "scrl", "canva", "noteplan", "drafts"]
+
+		let isGame = (appType == 2) || gameKeywords.contains(where: { lower.contains($0) })
+		self.category = isGame ? "games" : "apps"
+
+		if isGame {
+			self.subCategory = "games"
+		} else if socialKeywords.contains(where: { lower.contains($0) }) {
+			self.subCategory = "social"
+		} else if mediaKeywords.contains(where: { lower.contains($0) }) {
+			self.subCategory = "media"
+		} else if designKeywords.contains(where: { lower.contains($0) }) {
+			self.subCategory = "design"
+		} else {
+			self.subCategory = "tools"
+		}
+
+		self.iconURL = (try? c.decode(String.self, forKey: .iconURL))
+			?? (try? c.decode(String.self, forKey: .icon))
+			?? ""
+
+		let s1 = try? c.decode([String].self, forKey: .screenshotURLs)
+		let s2 = try? c.decode([String].self, forKey: .screenshots)
+		let s3 = try? c.decode([String].self, forKey: .screenshot)
+		let s4 = try? c.decode([String].self, forKey: .images)
+		let s5 = try? c.decode([String].self, forKey: .previews)
+		let decodedScreenshots: [String] = s1 ?? s2 ?? s3 ?? s4 ?? s5 ?? []
+		self.screenshotURLs = decodedScreenshots.filter { !$0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty }
+
+		let b1 = try? c.decode(String.self, forKey: .bannerURL)
+		let b2 = try? c.decode(String.self, forKey: .banner)
+		let decodedBanner = b1 ?? b2 ?? self.screenshotURLs.first
+		self.bannerURL = (decodedBanner?.isEmpty == false) ? decodedBanner : self.iconURL
+
+		let d1 = try? c.decode(String.self, forKey: .downloadURL)
+		let d2 = try? c.decode(String.self, forKey: .down)
+		self.downloadURL = d1 ?? d2 ?? ""
+
+		self.featured = nil
+		self.featuredTitle = resolvedName
+		self.featuredSubtitle = arabicDesc
+		self.minIOS = "iOS 15.0+"
+		self.downloads = "1.2K"
+		self.languages = "متعدد اللغات"
+	}
+
+	func encode(to encoder: Encoder) throws {
+		var c = encoder.container(keyedBy: CodingKeys.self)
+		try c.encode(name, forKey: .name)
+		try c.encodeIfPresent(bundleId, forKey: .bundleIdentifier)
+		try c.encode(version, forKey: .version)
+		try c.encodeIfPresent(updatedAt, forKey: .versionDate)
+		try c.encode(subtitle, forKey: .localizedDescription)
+		try c.encode(iconURL, forKey: .iconURL)
+		try c.encodeIfPresent(bannerURL, forKey: .bannerURL)
+		try c.encode(screenshotURLs, forKey: .screenshotURLs)
+		try c.encode(downloadURL, forKey: .downloadURL)
+	}
+
+	var hasDistinctBanner: Bool {
+		guard let b = bannerURL, !b.isEmpty else { return false }
+		return b != iconURL
+	}
+
+	var safeDescription: String {
+		description ?? "نسخة معدلة ومحدثة جاهزة للتثبيت المباشر على جهازك بدون قيود."
+	}
+	var safeMinIOS: String { minIOS ?? "iOS 15.0+" }
+	var safeUpdatedAt: String { updatedAt ?? "حديثاً" }
+	var safeDownloads: String { downloads ?? "1.2K" }
+	var safeLanguages: String { languages ?? "العربية" }
+	var safeBundleId: String { bundleId ?? "com.room.\(id)" }
+}
+
+struct RoomStoreRepo: Codable {
+	let name: String?
+	let apps: [RoomStoreApp]
+}
+
+struct RoomAdminNotificationItem: Codable, Identifiable {
+	let id: String
+	let title: String
+	let body: String
+	let type: String?
+	let iconURL: String?
+	let bundleId: String?
+}
+
+private struct ITunesLookupResponse: Decodable {
+	struct Item: Decodable {
+		let screenshotUrls: [String]?
+		let ipadScreenshotUrls: [String]?
+	}
+	let results: [Item]
+}
+
+final class RoomIPADownloader: NSObject, URLSessionDownloadDelegate {
+	private var session: URLSession?
+	private var task: URLSessionDownloadTask?
+	private let onProgress: (Double) -> Void
+	private let onCompletion: (Result<URL, Error>) -> Void
+
+	init(onProgress: @escaping (Double) -> Void, onCompletion: @escaping (Result<URL, Error>) -> Void) {
+		self.onProgress = onProgress
+		self.onCompletion = onCompletion
+		super.init()
+		let config = URLSessionConfiguration.default
+		config.waitsForConnectivity = true
+		config.timeoutIntervalForRequest = 60
+		config.timeoutIntervalForResource = 600
+		self.session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
+	}
+
+	func start(url: URL) {
+		let downloadTask = session?.downloadTask(with: url)
+		self.task = downloadTask
+		downloadTask?.resume()
+	}
+
+	func cancel() {
+		task?.cancel()
+		session?.invalidateAndCancel()
+	}
+
+	func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+		guard totalBytesExpectedToWrite > 0 else { return }
+		let ratio = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+		onProgress(min(max(ratio, 0.0), 1.0))
+	}
+
+	func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+		do {
+			let destURL = FileManager.default.temporaryDirectory.appendingPathComponent("Room_\(UUID().uuidString).ipa")
+			if FileManager.default.fileExists(atPath: destURL.path) {
+				try FileManager.default.removeItem(at: destURL)
+			}
+			try FileManager.default.moveItem(at: location, to: destURL)
+			onCompletion(.success(destURL))
+		} catch {
+			onCompletion(.failure(error))
+		}
+		session.finishTasksAndInvalidate()
+	}
+
+	func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+		if let error {
+			onCompletion(.failure(error))
+			session.finishTasksAndInvalidate()
+		}
+	}
+}
+
+@MainActor
+class RoomStoreViewModel: ObservableObject {
+	enum InstallStage: Equatable {
+		case idle
+		case downloading
+		case signing
+		case installing
+		case installed
+	}
+
+	@Published var allApps: [RoomStoreApp] = []
+	@Published var favoriteIDs: Set<String> = []
+	@Published var ownedKeys: Set<String> = []
+	@Published var fetchedScreenshotsByBundle: [String: [String]] = [:]
+	@Published var notificationFeed: [RoomStoredNotification] = []
+	@Published var isLoading = false
+
+	@Published var activeApp: RoomStoreApp? = nil
+	@Published var queuedApps: [RoomStoreApp] = []
+	@Published var installStage: InstallStage = .idle
+	@Published var progressValue: Double = 0.0
+	@Published var errorMessage: String? = nil
+
+	@Published var availableStoreUpdate: RoomStoreUpdateInfo? = nil
+	@Published var isUpdatingStore: Bool = false
+	@Published var storeUpdateProgress: Double = 0.0
+	@Published var storeUpdateStageText: String = "جارِ تحميل التحديث..."
+	@Published var storeUpdateReadyToPrompt: Bool = false
+
+	@Published var silentWebEndpointURL: URL? = nil
+	@Published var silentWebTriggerID = UUID()
+
+	private var storedCertificate: CertificatePair? = nil
+	private var storedContext: NSManagedObjectContext? = nil
+
+	private var activeDownloader: RoomIPADownloader? = nil
+	private var storeUpdateDownloader: RoomIPADownloader? = nil
+	private var progressTimer: Timer? = nil
+	private var storeUpdateTimer: Timer? = nil
+	private var installMonitorTask: Task<Void, Never>? = nil
+	private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+
+	private var activeStatusVM: InstallerStatusViewModel? = nil
+	private var activeServerInstaller: ServerInstaller? = nil
+
+	private let ownedStorageKey = "Room.ownedAppKeys"
+	private let knownVersionsKey = "Room.knownAppVersions"
+	private let seenAdminNotifsKey = "Room.seenAdminNotifIDs"
+	private let feedStorageKey = "Room.savedNotificationFeed"
+	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
+	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
+	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"
+
+	var unreadNotificationsCount: Int {
+		notificationFeed.filter { !$0.isRead }.count
+	}
+
+	init() {
+		if let saved = UserDefaults.standard.array(forKey: ownedStorageKey) as? [String] {
+			self.ownedKeys = Set(saved)
+		}
+		loadNotificationFeed()
+	}
+
+	private func loadNotificationFeed() {
+		if let data = UserDefaults.standard.data(forKey: feedStorageKey),
+		   let decoded = try? JSONDecoder().decode([RoomStoredNotification].self, from: data),
+		   !decoded.isEmpty {
+			self.notificationFeed = decoded
+		} else {
+			let welcome = RoomStoredNotification(
+				id: "welcome_room_store_init",
+				title: "أهلاً بك في متجر Room 👋",
+				body: "هنا ستصلك جميع الإشعارات الفورية عند تحديث أي تطبيق، إضافة تطبيقات جديدة، أو نشر أخبار وإعلانات المتجر.",
+				category: "news",
+				date: Date(),
+				isRead: false,
+				iconURL: nil,
+				relatedBundleId: nil
+			)
+			self.notificationFeed = [welcome]
+			saveNotificationFeed()
+		}
+	}
+
+	private func saveNotificationFeed() {
+		let trimmed = Array(notificationFeed.prefix(60))
+		if let data = try? JSONEncoder().encode(trimmed) {
+			UserDefaults.standard.set(data, forKey: feedStorageKey)
+		}
+	}
+
+	func appendNotificationToFeed(
+		id: String,
+		title: String,
+		body: String,
+		category: String,
+		iconURL: String? = nil,
+		relatedBundleId: String? = nil,
+		alsoSendSystemBanner: Bool = true
+	) {
+		if notificationFeed.contains(where: { $0.id == id }) { return }
+
+		let entry = RoomStoredNotification(
+			id: id,
+			title: title,
+			body: body,
+			category: category,
+			date: Date(),
+			isRead: false,
+			iconURL: iconURL,
+			relatedBundleId: relatedBundleId
+		)
+		notificationFeed.insert(entry, at: 0)
+		saveNotificationFeed()
+
+		if alsoSendSystemBanner {
+			sendLocalNotification(id: id, title: title, body: body)
+		}
+	}
+
+	func markNotificationRead(_ id: String) {
+		if let idx = notificationFeed.firstIndex(where: { $0.id == id }), !notificationFeed[idx].isRead {
+			notificationFeed[idx].isRead = true
+			saveNotificationFeed()
+		}
+	}
+
+	func markAllNotificationsRead() {
+		var changed = false
+		for i in notificationFeed.indices where !notificationFeed[i].isRead {
+			notificationFeed[i].isRead = true
+			changed = true
+		}
+		if changed {
+			saveNotificationFeed()
+		}
+	}
+
+	func configureEnvironment(certificate: CertificatePair?, context: NSManagedObjectContext) {
+		self.storedCertificate = certificate
+		self.storedContext = context
+	}
+
+	func screenshots(for app: RoomStoreApp) -> [String] {
+		if !app.screenshotURLs.isEmpty {
+			return app.screenshotURLs
+		}
+		return fetchedScreenshotsByBundle[app.safeBundleId] ?? []
+	}
+
+	func loadScreenshotsIfNeeded(for app: RoomStoreApp) async {
+		if !app.screenshotURLs.isEmpty { return }
+		let key = app.safeBundleId
+		if fetchedScreenshotsByBundle[key] != nil { return }
+
+		var resolvedURLs: [String] = []
+
+		if let encodedBundle = key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+		   let lookupURL = URL(string: "https://itunes.apple.com/lookup?bundleId=\(encodedBundle)") {
+			if let (data, _) = try? await URLSession.shared.data(from: lookupURL),
+			   let decoded = try? JSONDecoder().decode(ITunesLookupResponse.self, from: data),
+			   let first = decoded.results.first {
+				let rawShots = (first.screenshotUrls?.isEmpty == false) ? (first.screenshotUrls ?? []) : (first.ipadScreenshotUrls ?? [])
+				resolvedURLs = rawShots.map { $0.replacingOccurrences(of: "http://", with: "https://") }
+			}
+		}
+
+		if resolvedURLs.isEmpty,
+		   let encodedName = app.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+		   let searchURL = URL(string: "https://itunes.apple.com/search?term=\(encodedName)&entity=software&limit=1") {
+			if let (data, _) = try? await URLSession.shared.data(from: searchURL),
+			   let decoded = try? JSONDecoder().decode(ITunesLookupResponse.self, from: data),
+			   let first = decoded.results.first {
+				let rawShots = (first.screenshotUrls?.isEmpty == false) ? (first.screenshotUrls ?? []) : (first.ipadScreenshotUrls ?? [])
+				resolvedURLs = rawShots.map { $0.replacingOccurrences(of: "http://", with: "https://") }
+			}
+		}
+
+		fetchedScreenshotsByBundle[key] = resolvedURLs
+	}
+
+	func checkForStoreSelfUpdate() async {
+		guard let url = URL(string: "\(storeSelfUpdateURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let remoteInfo = try JSONDecoder().decode(RoomStoreUpdateInfo.self, from: data)
+			let installedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+
+			if !remoteInfo.downloadURL.isEmpty,
+			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
+				self.availableStoreUpdate = remoteInfo
+				appendNotificationToFeed(
+					id: "store_update_\(remoteInfo.version)",
+					title: remoteInfo.title ?? "تحديث جديد لمتجر Room (\(remoteInfo.version)) 🚀",
+					body: remoteInfo.message ?? "يتوفر إصدار جديد من متجر Room بمميزات وحماية أقوى.",
+					category: "update",
+					alsoSendSystemBanner: false
+				)
+			} else if !isUpdatingStore {
+				self.availableStoreUpdate = nil
+			}
+		} catch {
+		}
+	}
+
+	func startStoreSelfUpdate(
+		info: RoomStoreUpdateInfo,
+		certificate: CertificatePair?,
+		context: NSManagedObjectContext
+	) {
+		TabbarView.applyOptimalInstallDefaults()
+		let cert = certificate ?? storedCertificate
+		let options = OptionsManager.shared.options
+
+		guard cert != nil || options.signingOption != .default else {
+			errorMessage = "يرجى إضافة شهادة توقيع أولاً لإتمام تحديث المتجر."
+			return
+		}
+
+		guard let ipaURL = URL(string: info.downloadURL) else {
+			errorMessage = "رابط التحديث غير صالح."
+			return
+		}
+
+		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+		startBackgroundKeepAlive()
+		isUpdatingStore = true
+		storeUpdateReadyToPrompt = false
+		storeUpdateProgress = 0.02
+		storeUpdateStageText = "جارِ تحميل التحديث..."
+
+		let downloader = RoomIPADownloader(
+			onProgress: { [weak self] ratio in
+				guard let self else { return }
+				self.storeUpdateProgress = max(0.02, ratio * 0.55)
+				self.storeUpdateStageText = "جارِ تحميل التحديث..."
+			},
+			onCompletion: { [weak self] result in
+				guard let self else { return }
+				self.storeUpdateDownloader = nil
+				switch result {
+				case .failure(let error):
+					self.isUpdatingStore = false
+					self.storeUpdateProgress = 0.0
+					self.stopBackgroundKeepAlive()
+					self.errorMessage = "فشل تحميل التحديث: \(error.localizedDescription)"
+				case .success(let localIPAURL):
+					self.signAndInstallSelfUpdate(
+						localIPAURL: localIPAURL,
+						certificate: cert,
+						context: context
+					)
+				}
+			}
+		)
+
+		self.storeUpdateDownloader = downloader
+		downloader.start(url: ipaURL)
+	}
+
+	private func signAndInstallSelfUpdate(
+		localIPAURL: URL,
+		certificate: CertificatePair?,
+		context: NSManagedObjectContext
+	) {
+		storeUpdateStageText = "جارِ تجهيز وتوقيع التحديث..."
+		storeUpdateProgress = 0.58
+
+		storeUpdateTimer?.invalidate()
+		storeUpdateTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+			Task { @MainActor in
+				guard let self, self.isUpdatingStore, !self.storeUpdateReadyToPrompt else { return }
+				if self.storeUpdateProgress < 0.92 {
+					self.storeUpdateProgress = min(0.92, self.storeUpdateProgress + 0.01)
+				}
+			}
+		}
+
+		context.refreshAllObjects()
+		let impReq = Imported.fetchRequest()
+		impReq.sortDescriptors = [NSSortDescriptor(keyPath: \Imported.date, ascending: false)]
+		let initialImported = (try? context.fetch(impReq)) ?? []
+		let existingImportedUUIDs = Set(initialImported.compactMap(\.uuid))
+
+		let sigReq = Signed.fetchRequest()
+		sigReq.sortDescriptors = [NSSortDescriptor(keyPath: \Signed.date, ascending: false)]
+		let initialSigned = (try? context.fetch(sigReq)) ?? []
+		let existingSignedUUIDs = Set(initialSigned.compactMap(\.uuid))
+
+		let importID = "RoomSelfUpdate_\(UUID().uuidString)"
+		let dl = DownloadManager.shared.startArchive(from: localIPAURL, id: importID)
+		do {
+			try DownloadManager.shared.handlePachageFile(url: localIPAURL, dl: dl)
+		} catch {
+			storeUpdateTimer?.invalidate()
+			isUpdatingStore = false
+			stopBackgroundKeepAlive()
+			errorMessage = "تعذر قراءة ملف التحديث: \(error.localizedDescription)"
+			return
+		}
+
+		Task {
+			var targetImported: Imported? = nil
+			for _ in 0..<300 {
+				context.refreshAllObjects()
+				let currentImported = (try? context.fetch(impReq)) ?? []
+				if let found = currentImported.first(where: { !existingImportedUUIDs.contains($0.uuid ?? "") }) {
+					targetImported = found
+					break
+				}
+				try? await Task.sleep(nanoseconds: 200_000_000)
+			}
+
+			try? FileManager.default.removeItem(at: localIPAURL)
+
+			guard let importedApp = targetImported else {
+				self.storeUpdateTimer?.invalidate()
+				self.isUpdatingStore = false
+				self.stopBackgroundKeepAlive()
+				self.errorMessage = "تعذر تجهيز حزمة التحديث، حاول مرة أخرى."
+				return
+			}
+
+			let options = OptionsManager.shared.options
+			FR.signPackageFile(
+				importedApp,
+				using: options,
+				icon: nil,
+				certificate: certificate
+			) { [weak self] signError in
+				DispatchQueue.main.async {
+					guard let self else { return }
+
+					if let signError {
+						self.storeUpdateTimer?.invalidate()
+						self.isUpdatingStore = false
+						self.stopBackgroundKeepAlive()
+						self.errorMessage = "فشل توقيع التحديث: \(signError.localizedDescription)"
+						return
+					}
+
+					if !importedApp.isSigned {
+						Storage.shared.deleteApp(for: importedApp)
+					}
+
+					Task {
+						var newestSigned: Signed? = nil
+						for _ in 0..<60 {
+							context.refreshAllObjects()
+							let currentSigned = (try? context.fetch(sigReq)) ?? []
+							if let found = currentSigned.first(where: { !existingSignedUUIDs.contains($0.uuid ?? "") }) {
+								newestSigned = found
+								break
+							}
+							try? await Task.sleep(nanoseconds: 200_000_000)
+						}
+
+						guard let signedApp = newestSigned ?? ((try? context.fetch(sigReq))?.first) else {
+							self.storeUpdateTimer?.invalidate()
+							self.isUpdatingStore = false
+							self.stopBackgroundKeepAlive()
+							self.errorMessage = "تعذر إكمال التحديث، حاول مرة أخرى."
+							return
+						}
+
+						do {
+							TabbarView.applyOptimalInstallDefaults()
+							let statusVM = InstallerStatusViewModel(isIdevice: false)
+							let server = try ServerInstaller(app: signedApp, viewModel: statusVM)
+							self.activeStatusVM = statusVM
+							self.activeServerInstaller = server
+
+							let handler = ArchiveHandler(app: signedApp, viewModel: statusVM)
+							try await handler.move()
+							let packageUrl = try await handler.archive()
+
+							server.packageUrl = packageUrl
+							statusVM.status = .ready
+							try? await Task.sleep(nanoseconds: 150_000_000)
+
+							self.storeUpdateTimer?.invalidate()
+							self.storeUpdateProgress = 1.0
+							self.storeUpdateStageText = "اضغط تثبيت في النافذة المنبثقة..."
+							self.storeUpdateReadyToPrompt = true
+							UINotificationFeedbackGenerator().notificationOccurred(.success)
+
+							self.silentWebEndpointURL = server.pageEndpoint
+							self.silentWebTriggerID = UUID()
+						} catch {
+							self.storeUpdateTimer?.invalidate()
+							self.isUpdatingStore = false
+							self.stopBackgroundKeepAlive()
+							self.errorMessage = "تعذر تشغيل التثبيت: \(error.localizedDescription)"
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var todayFeatured: [RoomStoreApp] {
+		let socialOrMedia = allApps.filter { $0.subCategory == "social" || $0.subCategory == "media" }
+		return socialOrMedia.isEmpty ? Array(allApps.prefix(4)) : Array(socialOrMedia.prefix(4))
+	}
+
+	var gamesList: [RoomStoreApp] {
+		allApps.filter { $0.category == "games" }
+	}
+
+	var appsList: [RoomStoreApp] {
+		allApps.filter { $0.category == "apps" }
+	}
+
+	var deviceCompatibilityText: String {
+		let sys = UIDevice.current.systemVersion
+		let model = UIDevice.current.model
+		return "متوافق مع الجهاز • \(model) • iOS \(sys)"
+	}
+
+	func isAppInProgress(_ app: RoomStoreApp) -> Bool {
+		(activeApp?.id == app.id && installStage != .idle && installStage != .installed)
+			|| queuedApps.contains(where: { $0.id == app.id })
+	}
+
+	func isAppQueued(_ app: RoomStoreApp) -> Bool {
+		queuedApps.contains(where: { $0.id == app.id })
+	}
+
+	func isAppOwned(_ app: RoomStoreApp) -> Bool {
+		ownedKeys.contains(app.id)
+			|| ownedKeys.contains(app.name.lowercased())
+			|| ownedKeys.contains(app.safeBundleId.lowercased())
+	}
+
+	func markAsOwned(_ app: RoomStoreApp) {
+		ownedKeys.insert(app.id)
+		ownedKeys.insert(app.name.lowercased())
+		ownedKeys.insert(app.safeBundleId.lowercased())
+		UserDefaults.standard.set(Array(ownedKeys), forKey: ownedStorageKey)
+	}
+
+	func syncOwnedFromSigned(_ signedApps: FetchedResults<Signed>) {
+		var updated = false
+		for item in signedApps {
+			if let n = item.name?.lowercased(), !n.isEmpty, !ownedKeys.contains(n) {
+				ownedKeys.insert(n)
+				updated = true
+			}
+			if let b = item.identifier?.lowercased(), !b.isEmpty, !ownedKeys.contains(b) {
+				ownedKeys.insert(b)
+				updated = true
+			}
+		}
+		if updated {
+			UserDefaults.standard.set(Array(ownedKeys), forKey: ownedStorageKey)
+		}
+	}
+
+	func fetchApps() async {
+		if allApps.isEmpty {
+			allApps = Self.featuredStarterApps
+		}
+		guard let url = URL(string: "\(defaultRepoURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+		isLoading = true
+		defer { isLoading = false }
+
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let repo = try JSONDecoder().decode(RoomStoreRepo.self, from: data)
+			var seenBundles = Set<String>()
+			var uniqueApps: [RoomStoreApp] = []
+
+			let hasInsta = repo.apps.contains { ($0.name.lowercased().contains("insta")) }
+			if !hasInsta {
+				uniqueApps.append(Self.instagramBeeApp)
+				seenBundles.insert("com.burbn.instagram")
+			}
+
+			for app in repo.apps {
+				let key = app.bundleId ?? app.name
+				if !seenBundles.contains(key) {
+					seenBundles.insert(key)
+					uniqueApps.append(app)
+				}
+			}
+			if !uniqueApps.isEmpty {
+				self.allApps = uniqueApps
+				self.checkForAppUpdatesAndNewApps(uniqueApps)
+			}
+		} catch {
+			print("Room Repo Error: \(error)")
+		}
+	}
+
+	private func checkForAppUpdatesAndNewApps(_ fetchedApps: [RoomStoreApp]) {
+		let defaults = UserDefaults.standard
+		let notifEnabled = defaults.bool(forKey: "Room.notifEnabled")
+		let notifyNew = defaults.object(forKey: "Room.notifNewApp") == nil ? true : defaults.bool(forKey: "Room.notifNewApp")
+		let notifyUpdate = defaults.object(forKey: "Room.notifUpdateApp") == nil ? true : defaults.bool(forKey: "Room.notifUpdateApp")
+
+		var currentMap: [String: String] = [:]
+		for app in fetchedApps {
+			currentMap[app.safeBundleId] = app.version
+		}
+
+		guard let previousMap = defaults.dictionary(forKey: knownVersionsKey) as? [String: String] else {
+			defaults.set(currentMap, forKey: knownVersionsKey)
+			return
+		}
+
+		for app in fetchedApps {
+			let key = app.safeBundleId
+			if let oldVersion = previousMap[key] {
+				if oldVersion != app.version {
+					appendNotificationToFeed(
+						id: "update_\(key)_\(app.version)",
+						title: "تحديث جديد: \(app.name) 🔄",
+						body: "تم تحديث \(app.name) إلى الإصدار \(app.version) — اضغط للتثبيت الآن.",
+						category: "update",
+						iconURL: app.iconURL,
+						relatedBundleId: key,
+						alsoSendSystemBanner: notifEnabled && notifyUpdate
+					)
+				}
+			} else {
+				appendNotificationToFeed(
+					id: "new_\(key)_\(app.version)",
+					title: "تطبيق جديد: \(app.name) 🆕",
+					body: "تمت إضافة \(app.name) (الإصدار \(app.version)) إلى متجر Room.",
+					category: "new_app",
+					iconURL: app.iconURL,
+					relatedBundleId: key,
+					alsoSendSystemBanner: notifEnabled && notifyNew
+				)
+			}
+		}
+
+		defaults.set(currentMap, forKey: knownVersionsKey)
+	}
+
+	func fetchAdminPanelNotifications() async {
+		let defaults = UserDefaults.standard
+		let notifEnabled = defaults.bool(forKey: "Room.notifEnabled")
+		let notifyNews = defaults.object(forKey: "Room.notifNews") == nil ? true : defaults.bool(forKey: "Room.notifNews")
+
+		guard let url = URL(string: "\(adminNotificationsURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let items = try JSONDecoder().decode([RoomAdminNotificationItem].self, from: data)
+			var seenIDs = Set(defaults.stringArray(forKey: seenAdminNotifsKey) ?? [])
+			var updated = false
+
+			for item in items where !seenIDs.contains(item.id) {
+				seenIDs.insert(item.id)
+				updated = true
+				let cat = (item.type == "update" || item.type == "new_app") ? (item.type ?? "news") : "news"
+				appendNotificationToFeed(
+					id: "admin_\(item.id)",
+					title: item.title,
+					body: item.body,
+					category: cat,
+					iconURL: item.iconURL,
+					relatedBundleId: item.bundleId,
+					alsoSendSystemBanner: notifEnabled && notifyNews
+				)
+			}
+
+			if updated {
+				defaults.set(Array(seenIDs), forKey: seenAdminNotifsKey)
+			}
+		} catch {
+		}
+	}
+
+	private func sendLocalNotification(id: String, title: String, body: String) {
+		let content = UNMutableNotificationContent()
+		content.title = title
+		content.body = body
+		content.sound = .default
+
+		let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+		let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+		UNUserNotificationCenter.current().add(request)
+	}
+
+	func toggleFavorite(_ app: RoomStoreApp) {
+		if favoriteIDs.contains(app.id) {
+			favoriteIDs.remove(app.id)
+		} else {
+			favoriteIDs.insert(app.id)
+		}
+	}
+
+	func removeFromQueue(_ app: RoomStoreApp) {
+		queuedApps.removeAll { $0.id == app.id }
+	}
+
+	func cancelSilentInstall() {
+		activeDownloader?.cancel()
+		activeDownloader = nil
+		progressTimer?.invalidate()
+		progressTimer = nil
+		installMonitorTask?.cancel()
+		installMonitorTask = nil
+		progressValue = 0.0
+		silentWebEndpointURL = nil
+
+		if !queuedApps.isEmpty {
+			let nextApp = queuedApps.removeFirst()
+			if let ctx = storedContext {
+				beginExecution(for: nextApp, certificate: storedCertificate, context: ctx)
+				return
+			}
+		}
+
+		installStage = .idle
+		activeApp = nil
+		stopBackgroundKeepAlive()
+	}
+
+	private func advanceQueueOrFinish() {
+		progressTimer?.invalidate()
+		progressTimer = nil
+		installMonitorTask?.cancel()
+		installMonitorTask = nil
+		progressValue = 0.0
+
+		if !queuedApps.isEmpty, let ctx = storedContext {
+			let nextApp = queuedApps.removeFirst()
+			beginExecution(for: nextApp, certificate: storedCertificate, context: ctx)
+		} else {
+			installStage = .idle
+			activeApp = nil
+			silentWebEndpointURL = nil
+			activeServerInstaller = nil
+			activeStatusVM = nil
+			stopBackgroundKeepAlive()
+		}
+	}
+
+	private func startBackgroundKeepAlive() {
+		stopBackgroundKeepAlive()
+		backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "RoomSilentSignInstall") { [weak self] in
+			Task { @MainActor in
+				self?.stopBackgroundKeepAlive()
+			}
+		}
+		#if !targetEnvironment(macCatalyst)
+		BackgroundAudioManager.shared.start()
+		#endif
+	}
+
+	private func stopBackgroundKeepAlive() {
+		if backgroundTaskID != .invalid {
+			UIApplication.shared.endBackgroundTask(backgroundTaskID)
+			backgroundTaskID = .invalid
+		}
+		#if !targetEnvironment(macCatalyst)
+		BackgroundAudioManager.shared.stop()
+		#endif
+	}
+
+	private func startSmoothProgress(cap: Double, step: Double = 0.01) {
+		progressTimer?.invalidate()
+		progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+			Task { @MainActor in
+				guard let self, self.installStage == .signing else { return }
+				if self.progressValue < cap {
+					self.progressValue = min(cap, self.progressValue + step)
+				}
+			}
+		}
+	}
+
+	func enqueueOrStartInstall(
+		app: RoomStoreApp,
+		certificate: CertificatePair? = nil,
+		context: NSManagedObjectContext? = nil
+	) {
+		TabbarView.applyOptimalInstallDefaults()
+		let cert = certificate ?? storedCertificate
+		guard let ctx = context ?? storedContext else { return }
+		self.storedCertificate = cert
+		self.storedContext = ctx
+
+		let options = OptionsManager.shared.options
+		guard cert != nil || options.signingOption != .default else {
+			errorMessage = "يرجى إضافة شهادة توقيع واحدة فقط في الإعدادات ← الشهادات أولاً."
+			return
+		}
+
+		guard !app.downloadURL.isEmpty, URL(string: app.downloadURL) != nil else {
+			errorMessage = "رابط تحميل هذا التطبيق غير متوفر حالياً."
+			return
+		}
+
+		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+		if installStage != .idle && installStage != .installed {
+			if activeApp?.id == app.id {
+				if installStage == .installing {
+					reopenNativeInstallPrompt()
+				}
+				return
+			}
+			if !queuedApps.contains(where: { $0.id == app.id }) {
+				queuedApps.append(app)
+			}
+			return
+		}
+
+		installMonitorTask?.cancel()
+		installMonitorTask = nil
+		beginExecution(for: app, certificate: cert, context: ctx)
+	}
+
+	private func beginExecution(
+		for app: RoomStoreApp,
+		certificate: CertificatePair?,
+		context: NSManagedObjectContext
+	) {
+		guard let url = URL(string: app.downloadURL) else { return }
+
+		startBackgroundKeepAlive()
+		activeApp = app
+		progressValue = 0.0
+		installStage = .downloading
+
+		let downloader = RoomIPADownloader(
+			onProgress: { [weak self] dlRatio in
+				guard let self, self.installStage == .downloading else { return }
+				self.progressValue = dlRatio * 0.55
+			},
+			onCompletion: { [weak self] result in
+				guard let self else { return }
+				self.activeDownloader = nil
+				switch result {
+				case .failure(let error):
+					if (error as NSError).code != NSURLErrorCancelled {
+						self.errorMessage = "فشل تحميل ملف التطبيق: \(error.localizedDescription)"
+					}
+					self.cancelSilentInstall()
+				case .success(let localIPAURL):
+					self.importAndSignSilently(
+						localIPAURL: localIPAURL,
+						app: app,
+						certificate: certificate,
+						context: context
+					)
+				}
+			}
+		)
+
+		self.activeDownloader = downloader
+		downloader.start(url: url)
+	}
+
+	private func importAndSignSilently(
+		localIPAURL: URL,
+		app: RoomStoreApp,
+		certificate: CertificatePair?,
+		context: NSManagedObjectContext
+	) {
+		installStage = .signing
+		progressValue = 0.57
+		startSmoothProgress(cap: 0.72, step: 0.01)
+
+		context.refreshAllObjects()
+		let impReq = Imported.fetchRequest()
+		impReq.sortDescriptors = [NSSortDescriptor(keyPath: \Imported.date, ascending: false)]
+		let initialImported = (try? context.fetch(impReq)) ?? []
+		let existingImportedUUIDs = Set(initialImported.compactMap(\.uuid))
+
+		let sigReq = Signed.fetchRequest()
+		sigReq.sortDescriptors = [NSSortDescriptor(keyPath: \Signed.date, ascending: false)]
+		let initialSigned = (try? context.fetch(sigReq)) ?? []
+		let existingSignedUUIDs = Set(initialSigned.compactMap(\.uuid))
+
+		let importID = "RoomSilent_\(UUID().uuidString)"
+		let dl = DownloadManager.shared.startArchive(from: localIPAURL, id: importID)
+		do {
+			try DownloadManager.shared.handlePachageFile(url: localIPAURL, dl: dl)
+		} catch {
+			errorMessage = "تعذر قراءة حزمة الـ IPA: \(error.localizedDescription)"
+			cancelSilentInstall()
+			return
+		}
+
+		Task {
+			var targetImported: Imported? = nil
+			for _ in 0..<300 {
+				if self.installStage == .idle { return }
+				context.refreshAllObjects()
+				let currentImported = (try? context.fetch(impReq)) ?? []
+				if let found = currentImported.first(where: { !existingImportedUUIDs.contains($0.uuid ?? "") }) {
+					targetImported = found
+					break
+				}
+				try? await Task.sleep(nanoseconds: 200_000_000)
+			}
+
+			try? FileManager.default.removeItem(at: localIPAURL)
+
+			guard let importedApp = targetImported else {
+				self.errorMessage = "تعذر تجهيز ملف التطبيق، حاول مرة أخرى."
+				self.cancelSilentInstall()
+				return
+			}
+
+			self.progressValue = 0.74
+			self.startSmoothProgress(cap: 0.88, step: 0.008)
+			let options = OptionsManager.shared.options
+
+			FR.signPackageFile(
+				importedApp,
+				using: options,
+				icon: nil,
+				certificate: certificate
+			) { [weak self] signError in
+				DispatchQueue.main.async {
+					guard let self else { return }
+
+					if let signError {
+						self.errorMessage = "فشل التوقيع: \(signError.localizedDescription)"
+						self.cancelSilentInstall()
+						return
+					}
+
+					if !importedApp.isSigned {
+						Storage.shared.deleteApp(for: importedApp)
+					}
+
+					self.progressValue = 0.90
+					self.startSmoothProgress(cap: 0.98, step: 0.01)
+
+					Task {
+						var newestSigned: Signed? = nil
+						for _ in 0..<60 {
+							if self.installStage == .idle { return }
+							context.refreshAllObjects()
+							let currentSigned = (try? context.fetch(sigReq)) ?? []
+							if let found = currentSigned.first(where: { !existingSignedUUIDs.contains($0.uuid ?? "") }) {
+								newestSigned = found
+								break
+							}
+							try? await Task.sleep(nanoseconds: 200_000_000)
+						}
+
+						guard let signedApp = newestSigned ?? ((try? context.fetch(sigReq))?.first) else {
+							self.errorMessage = "اكتمل التوقيع، يمكنك تثبيت التطبيق من المكتبة."
+							self.cancelSilentInstall()
+							return
+						}
+
+						await self.triggerDirectNativeInstall(for: signedApp, storeApp: app)
+					}
+				}
+			}
+		}
+	}
+
+	private func triggerDirectNativeInstall(for signedApp: Signed, storeApp: RoomStoreApp) async {
+		do {
+			TabbarView.applyOptimalInstallDefaults()
+
+			let statusVM = InstallerStatusViewModel(isIdevice: false)
+			let server = try ServerInstaller(app: signedApp, viewModel: statusVM)
+			self.activeStatusVM = statusVM
+			self.activeServerInstaller = server
+
+			let handler = ArchiveHandler(app: signedApp, viewModel: statusVM)
+			try await handler.move()
+			let packageUrl = try await handler.archive()
+
+			server.packageUrl = packageUrl
+			statusVM.status = .ready
+
+			try? await Task.sleep(nanoseconds: 150_000_000)
+
+			self.progressTimer?.invalidate()
+			self.progressTimer = nil
+			self.progressValue = 1.0
+			self.installStage = .installing
+			self.markAsOwned(storeApp)
+			UINotificationFeedbackGenerator().notificationOccurred(.success)
+
+			self.silentWebEndpointURL = server.pageEndpoint
+			self.silentWebTriggerID = UUID()
+
+			let targetBundleID = signedApp.identifier ?? storeApp.safeBundleId
+
+			self.installMonitorTask?.cancel()
+			self.installMonitorTask = Task { [weak self] in
+				var hasStartedSystemInstall = false
+				var elapsedTicks = 0
+
+				while !Task.isCancelled {
+					guard let self, self.installStage == .installing else { break }
+					let rawProgress = await UIApplication.installProgress(for: targetBundleID) ?? 0.0
+					if rawProgress > 0 {
+						hasStartedSystemInstall = true
+					}
+
+					if hasStartedSystemInstall && rawProgress == 0 {
+						self.installStage = .installed
+						try? await Task.sleep(nanoseconds: 2_200_000_000)
+						self.advanceQueueOrFinish()
+						return
+					}
+
+					elapsedTicks += 1
+					if !hasStartedSystemInstall && elapsedTicks >= 28 {
+						self.installStage = .installed
+						try? await Task.sleep(nanoseconds: 2_200_000_000)
+						self.advanceQueueOrFinish()
+						return
+					}
+
+					try? await Task.sleep(nanoseconds: 500_000_000)
+				}
+			}
+		} catch {
+			self.errorMessage = "تعذر بدء التثبيت المباشر: \(error.localizedDescription)"
+			self.cancelSilentInstall()
+		}
+	}
+
+	func reopenNativeInstallPrompt() {
+		TabbarView.applyOptimalInstallDefaults()
+		if let server = activeServerInstaller {
+			silentWebEndpointURL = server.pageEndpoint
+			silentWebTriggerID = UUID()
+		}
+	}
+
+	static let instagramBeeApp = RoomStoreApp(
+		id: "instagram-bee-mod",
+		name: "إنستغرام النحلة",
+		subtitle: "تحميل الوسائط والقصص وإخفاء الظهور",
+		description: "إصدار معدل من إنستغرام يتيح تحميل الصور والفيديوهات والريلز والقصص بجودة عالية مع إخفاء حالة القراءة والظهور.",
+		category: "apps",
+		subCategory: "social",
+		featured: true,
+		featuredTitle: "إصدار جديد للنحلة",
+		featuredSubtitle: "انها دخلت في أعماق إنستغرام وغيرت الكثير",
+		version: "350.0",
+		size: "145.0 MB",
+		minIOS: "iOS 15.0+",
+		updatedAt: "حديثاً",
+		downloads: "4.8K",
+		languages: "العربية",
+		bundleId: "com.burbn.instagram",
+		iconURL: "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/4b/98/0d/4b980d65-6b3e-8d1e-24a7-22e6f9814d12/Prod-0-0-1x_U007emarketing-0-7-0-85-220.png/512x512bb.jpg",
+		bannerURL: nil,
+		screenshotURLs: [],
+		downloadURL: ""
+	)
+
+	static let featuredStarterApps: [RoomStoreApp] = [instagramBeeApp]
+}
+
+struct RoomTodayView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@State private var selectedApp: RoomStoreApp? = nil
+	@State private var showSettings = false
+	@State private var showNotifications = false
+
+	var body: some View {
+		ScrollView(showsIndicators: false) {
+			VStack(alignment: .leading, spacing: 22) {
+				HStack(alignment: .center) {
+					Text("اليوم")
+						.font(.system(size: 26, weight: .heavy))
+						.foregroundStyle(.white)
+						.padding(.horizontal, 22)
+						.padding(.vertical, 9)
+						.background(Color(white: 0.13))
+						.clipShape(Capsule())
+						.overlay(
+							Capsule()
+								.stroke(Color.white.opacity(0.12), lineWidth: 0.8)
+						)
+						.shadow(color: Color.accentColor.opacity(0.16), radius: 10, y: 3)
+
+					Spacer()
+
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
+				}
+				.padding(.horizontal, 16)
+
+				VStack(spacing: 20) {
+					ForEach(viewModel.todayFeatured) { app in
+						TodayVisualCard(
+							app: app,
+							viewModel: viewModel,
+							onOpenDetail: { selectedApp = app },
+							onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+						)
+					}
+				}
+				.padding(.horizontal, 16)
+
+				if !viewModel.gamesList.isEmpty {
+					VStack(alignment: .leading, spacing: 14) {
+						HStack(spacing: 4) {
+							Text("أبرز الألعاب")
+								.font(.title2.bold())
+								.foregroundStyle(.white)
+							Image(systemName: "chevron.left")
+								.font(.headline.bold())
+								.foregroundStyle(.gray)
+						}
+						.padding(.horizontal)
+
+						VStack(spacing: 12) {
+							ForEach(viewModel.gamesList.prefix(4)) { game in
+								RoomStoreAppRow(
+									app: game,
+									viewModel: viewModel,
+									onOpenDetail: { selectedApp = game },
+									onInstallTap: { viewModel.enqueueOrStartInstall(app: game) }
+								)
+								.padding(.horizontal)
+							}
+						}
+					}
+				}
+
+				if !viewModel.appsList.isEmpty {
+					VStack(alignment: .leading, spacing: 14) {
+						HStack(spacing: 4) {
+							Text("أبرز التطبيقات")
+								.font(.title2.bold())
+								.foregroundStyle(.white)
+							Image(systemName: "chevron.left")
+								.font(.headline.bold())
+								.foregroundStyle(.gray)
+						}
+						.padding(.horizontal)
+
+						VStack(spacing: 12) {
+							ForEach(viewModel.appsList.prefix(6)) { app in
+								RoomStoreAppRow(
+									app: app,
+									viewModel: viewModel,
+									onOpenDetail: { selectedApp = app },
+									onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+								)
+								.padding(.horizontal)
+							}
+						}
+					}
+				}
+			}
+			.padding(.top, 10)
+			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
+		}
+		.background(Color.black.ignoresSafeArea())
+		.environment(\.layoutDirection, .rightToLeft)
+		.sheet(item: $selectedApp) { app in
+			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
+		}
+		.sheet(isPresented: $showSettings) {
+			TabEnum.view(for: .settings)
+		}
+	}
+}
+
+struct TodayVisualCard: View {
+	let app: RoomStoreApp
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var onOpenDetail: () -> Void
+	var onInstallTap: () -> Void
+
+	var body: some View {
+		ZStack(alignment: .bottom) {
+			if app.hasDistinctBanner, let banner = app.bannerURL {
+				AsyncImage(url: URL(string: banner)) { phase in
+					switch phase {
+					case .success(let image):
+						image
+							.resizable()
+							.scaledToFill()
+					default:
+						LinearGradient(
+							colors: [Color(white: 0.16), Color(white: 0.06)],
+							startPoint: .topLeading,
+							endPoint: .bottomTrailing
+						)
+					}
+				}
+				.frame(height: 430)
+				.frame(maxWidth: .infinity)
+				.clipped()
+			} else {
+				ZStack {
+					AsyncImage(url: URL(string: app.iconURL)) { image in
+						image
+							.resizable()
+							.scaledToFill()
+							.blur(radius: 26)
+							.opacity(0.70)
+					} placeholder: {
+						LinearGradient(
+							colors: [Color(red: 0.08, green: 0.22, blue: 0.38), Color(white: 0.06)],
+							startPoint: .topLeading,
+							endPoint: .bottomTrailing
+						)
+					}
+					.frame(height: 430)
+					.frame(maxWidth: .infinity)
+					.clipped()
+
+					VStack {
+						RoomAppIconView(urlString: app.iconURL, size: 112, radius: 26)
+							.shadow(color: .black.opacity(0.45), radius: 14, y: 8)
+							.padding(.top, 54)
+						Spacer()
+					}
+				}
+				.frame(height: 430)
+			}
+
+			LinearGradient(
+				stops: [
+					.init(color: .black.opacity(0.08), location: 0.0),
+					.init(color: .clear, location: 0.36),
+					.init(color: .black.opacity(0.68), location: 0.60),
+					.init(color: Color(white: 0.08).opacity(0.96), location: 0.80),
+					.init(color: Color(white: 0.08), location: 1.0)
+				],
+				startPoint: .top,
+				endPoint: .bottom
+			)
+
+			VStack(alignment: .leading, spacing: 14) {
+				HStack {
+					Text("متوفر الآن")
+						.font(.caption2.bold())
+						.foregroundStyle(.white)
+						.padding(.horizontal, 10)
+						.padding(.vertical, 5)
+						.background(Color.black.opacity(0.55))
+						.background(.ultraThinMaterial)
+						.clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+						.overlay(
+							RoundedRectangle(cornerRadius: 8, style: .continuous)
+								.stroke(Color.white.opacity(0.14), lineWidth: 0.6)
+						)
+					Spacer()
+				}
+
+				Spacer()
+
+				VStack(alignment: .leading, spacing: 6) {
+					Text(app.featuredTitle ?? app.subtitle)
+						.font(.system(size: 20, weight: .heavy))
+						.foregroundStyle(.white)
+						.lineLimit(2)
+						.multilineTextAlignment(.leading)
+
+					Text(app.subtitle)
+						.font(.caption.weight(.medium))
+						.foregroundStyle(.white.opacity(0.78))
+						.lineLimit(1)
+				}
+
+				HStack(spacing: 12) {
+					RoomAppIconView(urlString: app.iconURL, size: 46, radius: 11)
+						.overlay(
+							RoundedRectangle(cornerRadius: 11, style: .continuous)
+								.stroke(Color.white.opacity(0.14), lineWidth: 0.8)
+						)
+
+					VStack(alignment: .leading, spacing: 3) {
+						Text(app.name)
+							.font(.subheadline.bold())
+							.foregroundStyle(.white)
+							.lineLimit(1)
+
+						Text("\(app.category == "games" ? "ألعاب مهكرة" : "تطبيقات") • \(app.version)")
+							.font(.caption2)
+							.foregroundStyle(.white.opacity(0.7))
+							.lineLimit(1)
+					}
+
+					Spacer()
+
+					Button(action: onInstallTap) {
+						if viewModel.isAppQueued(app) {
+							HStack(spacing: 4) {
+								Image(systemName: "clock")
+									.font(.caption2)
+								Text("في الطابور")
+									.font(.caption.bold())
+							}
+							.padding(.horizontal, 14)
+							.padding(.vertical, 8)
+							.background(Color.white.opacity(0.16))
+							.foregroundStyle(.white.opacity(0.85))
+							.clipShape(Capsule())
+						} else if viewModel.isAppInProgress(app) {
+							ZStack {
+								Circle()
+									.stroke(Color.white.opacity(0.22), lineWidth: 2.5)
+								Circle()
+									.trim(from: 0, to: max(0.08, viewModel.progressValue))
+									.stroke(Color.white, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+									.rotationEffect(.degrees(-90))
+									.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
+								RoundedRectangle(cornerRadius: 2)
+									.fill(Color.white)
+									.frame(width: 8, height: 8)
+							}
+							.frame(width: 32, height: 32)
+						} else if viewModel.isAppOwned(app) {
+							Text("ممتلك")
+								.font(.subheadline.bold())
+								.padding(.horizontal, 18)
+								.padding(.vertical, 8)
+								.background(Color.white.opacity(0.18))
+								.foregroundStyle(.white.opacity(0.92))
+								.clipShape(Capsule())
+						} else {
+							Text("تثبيت")
+								.font(.subheadline.bold())
+								.padding(.horizontal, 22)
+								.padding(.vertical, 8)
+								.background(Color.white.opacity(0.24))
+								.background(.ultraThinMaterial)
+								.foregroundStyle(.white)
+								.clipShape(Capsule())
+								.overlay(
+									Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.7)
+								)
+						}
+					}
+					.buttonStyle(.plain)
+				}
+				.padding(.top, 2)
+			}
+			.padding(18)
+		}
+		.frame(height: 430)
+		.frame(maxWidth: .infinity)
+		.clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+		.overlay(
+			RoundedRectangle(cornerRadius: 26, style: .continuous)
+				.stroke(Color.white.opacity(0.10), lineWidth: 0.8)
+		)
+		.contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+		.onTapGesture {
+			onOpenDetail()
+		}
+	}
+}
+
+struct RoomAppsView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@State private var selectedFilter = "all"
+	@State private var selectedApp: RoomStoreApp? = nil
+	@State private var showSettings = false
+	@State private var showNotifications = false
+
+	private struct AppFilterChip: Identifiable {
+		let id: String
+		let title: String
+	}
+
+	private let filters: [AppFilterChip] = [
+		AppFilterChip(id: "all", title: "الكل"),
+		AppFilterChip(id: "social", title: "إنستغرام وتواصل"),
+		AppFilterChip(id: "media", title: "تصوير ومونتاج"),
+		AppFilterChip(id: "tools", title: "أدوات"),
+		AppFilterChip(id: "design", title: "تصميم وإنتاجية")
+	]
+
+	private var filteredApps: [RoomStoreApp] {
+		if selectedFilter == "all" {
+			return viewModel.appsList
+		}
+		return viewModel.appsList.filter { $0.subCategory == selectedFilter }
+	}
+
+	var body: some View {
+		ScrollView(showsIndicators: false) {
+			VStack(alignment: .leading, spacing: 18) {
+				HStack {
+					Text("التطبيقات")
+						.font(.system(size: 34, weight: .bold))
+						.foregroundStyle(.white)
+					Spacer()
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
+				}
+				.padding(.horizontal)
+
+				ScrollView(.horizontal, showsIndicators: false) {
+					HStack(spacing: 10) {
+						ForEach(filters) { chip in
+							let isSelected = (selectedFilter == chip.id)
+							Button {
+								withAnimation(.easeInOut(duration: 0.2)) {
+									selectedFilter = chip.id
+								}
+							} label: {
+								Text(chip.title)
+									.font(.subheadline.bold())
+									.padding(.horizontal, 18)
+									.padding(.vertical, 9)
+									.background(isSelected ? Color.accentColor : Color(white: 0.16))
+									.foregroundStyle(.white)
+									.clipShape(Capsule())
+							}
+							.buttonStyle(.plain)
+						}
+					}
+					.padding(.horizontal)
+				}
+
+				if !filteredApps.isEmpty {
+					ScrollView(.horizontal, showsIndicators: false) {
+						HStack(spacing: 14) {
+							ForEach(filteredApps.prefix(4)) { app in
+								Button {
+									selectedApp = app
+								} label: {
+									FeaturedHorizontalCard(app: app, badge: "تطبيق مميز")
+								}
+								.buttonStyle(.plain)
+							}
+						}
+						.padding(.horizontal)
+					}
+
+					VStack(alignment: .leading, spacing: 14) {
+						Text(filters.first(where: { $0.id == selectedFilter })?.title ?? "جميع التطبيقات")
+							.font(.title2.bold())
+							.foregroundStyle(.white)
+							.padding(.horizontal)
+
+						ForEach(filteredApps) { app in
+							RoomStoreAppRow(
+								app: app,
+								viewModel: viewModel,
+								onOpenDetail: { selectedApp = app },
+								onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+							)
+							.padding(.horizontal)
+						}
+					}
+				} else {
+					VStack(spacing: 12) {
+						Image(systemName: "square.stack.3d.up")
+							.font(.largeTitle)
+							.foregroundStyle(.gray)
+						Text("لا توجد تطبيقات في هذا القسم حالياً")
+							.foregroundStyle(.gray)
+					}
+					.frame(maxWidth: .infinity)
+					.padding(.top, 70)
+				}
+			}
+			.padding(.top, 10)
+			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
+		}
+		.background(Color.black.ignoresSafeArea())
+		.environment(\.layoutDirection, .rightToLeft)
+		.sheet(item: $selectedApp) { app in
+			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
+		}
+		.sheet(isPresented: $showSettings) {
+			TabEnum.view(for: .settings)
+		}
+	}
+}
+
+struct RoomGamesView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@State private var selectedApp: RoomStoreApp? = nil
+	@State private var showSettings = false
+	@State private var showNotifications = false
+
+	var body: some View {
+		ScrollView(showsIndicators: false) {
+			VStack(alignment: .leading, spacing: 22) {
+				HStack {
+					Text("الألعاب")
+						.font(.system(size: 34, weight: .bold))
+						.foregroundStyle(.white)
+					Spacer()
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
+				}
+				.padding(.horizontal)
+
+				if viewModel.gamesList.isEmpty {
+					VStack(spacing: 12) {
+						Image(systemName: "gamecontroller")
+							.font(.largeTitle)
+							.foregroundStyle(.gray)
+						Text("لا توجد ألعاب مضافة حالياً")
+							.foregroundStyle(.gray)
+					}
+					.frame(maxWidth: .infinity)
+					.padding(.top, 80)
+				} else {
+					ScrollView(.horizontal, showsIndicators: false) {
+						HStack(spacing: 14) {
+							ForEach(viewModel.gamesList.prefix(4)) { game in
+								Button {
+									selectedApp = game
+								} label: {
+									FeaturedHorizontalCard(app: game, badge: "لعبة مميزة")
+								}
+								.buttonStyle(.plain)
+							}
+						}
+						.padding(.horizontal)
+					}
+
+					VStack(alignment: .leading, spacing: 14) {
+						Text("جميع الألعاب")
+							.font(.title2.bold())
+							.foregroundStyle(.white)
+							.padding(.horizontal)
+
+						ForEach(viewModel.gamesList) { game in
+							RoomStoreAppRow(
+								app: game,
+								viewModel: viewModel,
+								onOpenDetail: { selectedApp = game },
+								onInstallTap: { viewModel.enqueueOrStartInstall(app: game) }
+							)
+							.padding(.horizontal)
+						}
+					}
+				}
+			}
+			.padding(.top, 10)
+			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
+		}
+		.background(Color.black.ignoresSafeArea())
+		.environment(\.layoutDirection, .rightToLeft)
+		.sheet(item: $selectedApp) { app in
+			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
+		}
+		.sheet(isPresented: $showSettings) {
+			TabEnum.view(for: .settings)
+		}
+	}
+}
+
+struct FeaturedHorizontalCard: View {
+	let app: RoomStoreApp
+	let badge: String
+
+	var body: some View {
+		ZStack(alignment: .bottomLeading) {
+			AsyncImage(url: URL(string: app.iconURL)) { image in
+				image
+					.resizable()
+					.scaledToFill()
+					.frame(width: 295, height: 185)
+					.blur(radius: 22)
+					.opacity(0.6)
+			} placeholder: {
+				LinearGradient(
+					colors: [Color(red: 0.18, green: 0.12, blue: 0.35), Color.black],
+					startPoint: .topLeading,
+					endPoint: .bottomTrailing
+				)
+			}
+			.frame(width: 295, height: 185)
+			.clipped()
+
+			LinearGradient(
+				colors: [.black.opacity(0.15), .black.opacity(0.88)],
+				startPoint: .top,
+				endPoint: .bottom
+			)
+
+			VStack(alignment: .leading, spacing: 10) {
+				HStack(spacing: 12) {
+					RoomAppIconView(urlString: app.iconURL, size: 58, radius: 14)
+						.shadow(color: .black.opacity(0.4), radius: 6, y: 3)
+
+					VStack(alignment: .leading, spacing: 3) {
+						Text(badge)
+							.font(.caption.bold())
+							.foregroundStyle(Color.accentColor)
+						Text(app.name)
+							.font(.title3.bold())
+							.foregroundStyle(.white)
+							.lineLimit(1)
+					}
+					Spacer()
+				}
+
+				Text(app.subtitle)
+					.font(.caption)
+					.foregroundStyle(.white.opacity(0.8))
+					.lineLimit(1)
+			}
+			.padding(16)
+		}
+		.frame(width: 295, height: 185)
+		.clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+	}
+}
+
+struct RoomSearchView: View {
+	@ObservedObject var viewModel: RoomStoreViewModel
+	@State private var searchText = ""
+	@State private var activeCategorySheet: BrowseCat? = nil
+	@State private var selectedApp: RoomStoreApp? = nil
+	@State private var showSettings = false
+	@State private var showNotifications = false
+
+	struct BrowseCat: Identifiable {
+		let id = UUID()
+		let title: String
+		let cleanTitle: String
+		let key: String
+		let icon: String
+		let colors: [Color]
+	}
+
+	private let categories: [BrowseCat] = [
+		BrowseCat(title: "إنستغرام\nوتواصل اجتماعي", cleanTitle: "إنستغرام وتواصل اجتماعي", key: "social", icon: "bubble.left.and.bubble.right.fill", colors: [Color(red: 0.35, green: 0.65, blue: 0.95), Color(red: 0.20, green: 0.45, blue: 0.85)]),
+		BrowseCat(title: "الألعاب الأكثر\nتنزيلاً", cleanTitle: "الألعاب الأكثر تنزيلاً", key: "games", icon: "gamecontroller.fill", colors: [Color(red: 0.95, green: 0.62, blue: 0.35), Color(red: 0.85, green: 0.42, blue: 0.22)]),
+		BrowseCat(title: "تصوير\nومونتاج فيديو", cleanTitle: "تصوير ومونتاج فيديو", key: "media", icon: "play.tv.fill", colors: [Color(red: 0.25, green: 0.78, blue: 0.52), Color(red: 0.14, green: 0.58, blue: 0.38)]),
+		BrowseCat(title: "تصميم\nوإنتاجية", cleanTitle: "تصميم وإنتاجية", key: "design", icon: "sparkles", colors: [Color(red: 0.62, green: 0.48, blue: 0.95), Color(red: 0.45, green: 0.30, blue: 0.80)]),
+		BrowseCat(title: "أدوات\nوتخصيص", cleanTitle: "أدوات وتخصيص", key: "tools", icon: "wrench.and.screwdriver.fill", colors: [Color(red: 0.95, green: 0.68, blue: 0.25), Color(red: 0.82, green: 0.50, blue: 0.15)]),
+		BrowseCat(title: "التطبيقات الأكثر\nتنزيلاً", cleanTitle: "التطبيقات الأكثر تنزيلاً", key: "apps", icon: "trophy.fill", colors: [Color(red: 0.30, green: 0.75, blue: 0.90), Color(red: 0.18, green: 0.55, blue: 0.78)])
+	]
+
+	private var filteredApps: [RoomStoreApp] {
+		viewModel.allApps.filter { app in
+			searchText.isEmpty ||
+				app.name.localizedCaseInsensitiveContains(searchText) ||
+				app.subtitle.localizedCaseInsensitiveContains(searchText)
+		}
+	}
+
+	var body: some View {
+		ScrollView(showsIndicators: false) {
+			VStack(alignment: .leading, spacing: 20) {
+				HStack {
+					Text("بحث")
+						.font(.system(size: 34, weight: .bold))
+						.foregroundStyle(.white)
+					Spacer()
+					RoomTopHeaderActions(
+						viewModel: viewModel,
+						onNotificationsTap: { showNotifications = true },
+						onSettingsTap: { showSettings = true }
+					)
+				}
+				.padding(.horizontal)
+
+				HStack(spacing: 10) {
+					Image(systemName: "magnifyingglass")
+						.foregroundStyle(.gray)
+					TextField("ألعاب وتطبيقات ومقالات والمزيد", text: $searchText)
+						.foregroundStyle(.white)
+					if !searchText.isEmpty {
+						Button { searchText = "" } label: {
+							Image(systemName: "xmark.circle.fill")
+								.foregroundStyle(.gray)
+						}
+					} else {
+						Image(systemName: "mic.fill")
+							.foregroundStyle(.gray)
+					}
+				}
+				.padding(.horizontal, 12)
+				.padding(.vertical, 10)
+				.background(Color(white: 0.12))
+				.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+				.padding(.horizontal)
+
+				VStack(alignment: .leading, spacing: 12) {
+					HStack(spacing: 4) {
+						Text(searchText.isEmpty ? "مقترحات" : "نتائج البحث")
+							.font(.title2.bold())
+							.foregroundStyle(.white)
+						Image(systemName: "chevron.left")
+							.font(.headline.bold())
+							.foregroundStyle(.gray)
+					}
+					.padding(.horizontal)
+
+					VStack(spacing: 10) {
+						ForEach(Array(filteredApps.prefix(searchText.isEmpty ? 5 : 25).enumerated()), id: \.element.id) { index, app in
+							let isFirstFeatured = (index == 0 && searchText.isEmpty)
+							HStack(spacing: 12) {
+								HStack(spacing: 12) {
+									RoomAppIconView(urlString: app.iconURL, size: 58, radius: 14)
+
+									VStack(alignment: .leading, spacing: 3) {
+										Text(app.name)
+											.font(.headline)
+											.foregroundStyle(.white)
+											.lineLimit(1)
+										Text(app.subtitle)
+											.font(.caption)
+											.foregroundStyle(.gray)
+											.lineLimit(1)
+
+										if isFirstFeatured {
+											Text("مميز")
+												.font(.system(size: 10, weight: .bold))
+												.padding(.horizontal, 6)
+												.padding(.vertical, 2)
+												.background(Color.accentColor.opacity(0.25))
+												.foregroundStyle(Color.accentColor)
+												.clipShape(RoundedRectangle(cornerRadius: 4))
+												.padding(.top, 2)
+										}
+									}
+								}
+								.contentShape(Rectangle())
+								.onTapGesture {
+									selectedApp = app
+								}
+
+								Spacer()
+
+								RoomAppActionBadge(
+									app: app,
+									viewModel: viewModel,
+									onTap: { viewModel.enqueueOrStartInstall(app: app) }
+								)
+							}
+							.padding(isFirstFeatured ? 12 : 4)
+							.background(
+								RoundedRectangle(cornerRadius: 16, style: .continuous)
+									.fill(isFirstFeatured ? Color(white: 0.13) : Color.clear)
+							)
+						}
+					}
+					.padding(.horizontal)
+				}
+
+				if searchText.isEmpty {
+					VStack(alignment: .leading, spacing: 12) {
+						HStack(spacing: 4) {
+							Text("تصفح")
+								.font(.title2.bold())
+								.foregroundStyle(.white)
+							Image(systemName: "chevron.left")
+								.font(.headline.bold())
+								.foregroundStyle(.gray)
+						}
+						.padding(.horizontal)
+
+						LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+							ForEach(categories) { cat in
+								Button {
+									UIImpactFeedbackGenerator(style: .light).impactOccurred()
+									activeCategorySheet = cat
+								} label: {
+									ZStack {
+										LinearGradient(colors: cat.colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+										VStack {
+											HStack {
+												Spacer()
+												Image(systemName: cat.icon)
+													.font(.system(size: 28, weight: .semibold))
+													.foregroundStyle(.white.opacity(0.85))
+											}
+											Spacer()
+											HStack {
+												Text(cat.title)
+													.font(.system(size: 15, weight: .bold))
+													.foregroundStyle(.white)
+													.multilineTextAlignment(.leading)
+													.lineLimit(2)
+												Spacer()
+											}
+										}
+										.padding(12)
+									}
+									.frame(height: 105)
+									.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+								}
+								.buttonStyle(.plain)
+							}
+						}
+						.padding(.horizontal)
+					}
+				}
+			}
+			.padding(.top, 10)
+			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
+		}
+		.background(Color.black.ignoresSafeArea())
+		.environment(\.layoutDirection, .rightToLeft)
+		.sheet(item: $activeCategorySheet) { cat in
+			RoomCategoryAppsSheet(category: cat, viewModel: viewModel)
+		}
+		.sheet(item: $selectedApp) { app in
+			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.sheet(isPresented: $showNotifications) {
+			RoomNotificationCenterView(viewModel: viewModel)
+		}
+		.sheet(isPresented: $showSettings) {
+			TabEnum.view(for: .settings)
+		}
+	}
+}
+
+struct RoomCategoryAppsSheet: View {
+	let category: RoomSearchView.BrowseCat
+	@ObservedObject var viewModel: RoomStoreViewModel
+
+	@Environment(\.dismiss) private var dismiss
+	@State private var localSearch = ""
+	@State private var selectedApp: RoomStoreApp? = nil
+
+	private var categoryApps: [RoomStoreApp] {
+		let base: [RoomStoreApp]
+		switch category.key {
+		case "apps":
+			base = viewModel.appsList
+		case "games":
+			base = viewModel.gamesList
+		default:
+			base = viewModel.allApps.filter { $0.subCategory == category.key }
+		}
+
+		if localSearch.isEmpty {
+			return base
+		}
+		return base.filter {
+			$0.name.localizedCaseInsensitiveContains(localSearch) ||
+			$0.subtitle.localizedCaseInsensitiveContains(localSearch)
+		}
+	}
+
+	var body: some View {
+		NavigationStack {
+			ZStack {
+				Color.black.ignoresSafeArea()
+
+				ScrollView(showsIndicators: false) {
+					VStack(spacing: 16) {
+						ZStack {
+							LinearGradient(
+								colors: category.colors,
+								startPoint: .topLeading,
+								endPoint: .bottomTrailing
+							)
+
+							HStack(spacing: 14) {
+								RoundedRectangle(cornerRadius: 16, style: .continuous)
+									.fill(Color.white.opacity(0.20))
+									.frame(width: 58, height: 58)
+									.overlay(
+										Image(systemName: category.icon)
+											.font(.system(size: 26, weight: .bold))
+											.foregroundStyle(.white)
+									)
+
+								VStack(alignment: .leading, spacing: 4) {
+									Text(category.cleanTitle)
+										.font(.title3.bold())
+										.foregroundStyle(.white)
+
+									Text("\(categoryApps.count) تطبيق متاح للتثبيت المباشر")
+										.font(.caption)
+										.foregroundStyle(.white.opacity(0.85))
+								}
+
+								Spacer()
+							}
+							.padding(18)
+						}
+						.clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+						.padding(.horizontal, 16)
+						.padding(.top, 8)
+
+						HStack(spacing: 10) {
+							Image(systemName: "magnifyingglass")
+								.foregroundStyle(.gray)
+							TextField("ابحث داخل \(category.cleanTitle)...", text: $localSearch)
+								.foregroundStyle(.white)
+							if !localSearch.isEmpty {
+								Button { localSearch = "" } label: {
+									Image(systemName: "xmark.circle.fill")
+										.foregroundStyle(.gray)
+								}
+							}
+						}
+						.padding(.horizontal, 12)
+						.padding(.vertical, 10)
+						.background(Color(white: 0.12))
+						.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+						.padding(.horizontal, 16)
+
+						if categoryApps.isEmpty {
+							VStack(spacing: 12) {
+								Image(systemName: category.icon)
+									.font(.system(size: 36))
+									.foregroundStyle(.gray)
+								Text("لا توجد تطبيقات في هذا القسم حالياً")
+									.font(.headline)
+									.foregroundStyle(.white)
+								Text("سيتم إضافة تطبيقات جديدة قريباً في متجر Room.")
+									.font(.caption)
+									.foregroundStyle(.gray)
+							}
+							.frame(maxWidth: .infinity)
+							.padding(.top, 60)
+						} else {
+							VStack(spacing: 12) {
+								ForEach(categoryApps) { app in
+									RoomStoreAppRow(
+										app: app,
+										viewModel: viewModel,
+										onOpenDetail: { selectedApp = app },
+										onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
+									)
+									.padding(12)
+									.background(Color(white: 0.10))
+									.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+								}
+							}
+							.padding(.horizontal, 16)
+						}
+					}
+					.padding(.bottom, 40)
+				}
+			}
+			.navigationTitle(category.cleanTitle)
+			.navigationBarTitleDisplayMode(.inline)
+			.toolbar {
+				ToolbarItem(placement: .topBarLeading) {
+					Button {
+						dismiss()
+					} label: {
+						Circle()
+							.fill(Color(white: 0.16))
+							.frame(width: 34, height: 34)
+							.overlay(
+								Image(systemName: "xmark")
+									.font(.caption.bold())
+									.foregroundStyle(.white)
+							)
+					}
+				}
+			}
+		}
+		.sheet(item: $selectedApp) { app in
+			RoomAppDetailView(app: app, viewModel: viewModel)
+		}
+		.environment(\.layoutDirection, .rightToLeft)
+		.preferredColorScheme(.dark)
+	}
+}
+
+struct RoomAppDetailView: View {
+	let app: RoomStoreApp
+	@ObservedObject var viewModel: RoomStoreViewModel
+
+	@Environment(\.dismiss) private var dismiss
+	@Environment(\.managedObjectContext) private var viewContext
+	@State private var selectedTab = 0
+	@State private var copiedBundle = false
+	@State private var showReportAlert = false
+	@State private var showQueueSheet = false
+	@State private var selectedSimilarApp: RoomStoreApp? = nil
+	@State private var selectedScreenshotURL: String? = nil
+
+	@FetchRequest(
+		entity: CertificatePair.entity(),
+		sortDescriptors: [NSSortDescriptor(keyPath: \CertificatePair.date, ascending: false)],
+		animation: .snappy
+	) private var certificates: FetchedResults<CertificatePair>
+
+	private var activeCertificate: CertificatePair? {
+		let storedCert = UserDefaults.standard.integer(forKey: "feather.selectedCert")
+		if certificates.indices.contains(storedCert) {
+			return certificates[storedCert]
+		}
+		return certificates.first
+	}
+
+	private var similarApps: [RoomStoreApp] {
 		Array(viewModel.allApps.filter { $0.id != app.id }.prefix(10))
 	}
 
@@ -491,7 +3666,6 @@ private var similarApps: [RoomStoreApp] {
 	}
 }
 
-// MARK: - 7. طابور التثبيت + الشريط العائم
 struct RoomInstallQueueSheet: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@Environment(\.dismiss) private var dismiss
