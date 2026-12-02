@@ -125,17 +125,19 @@ struct TabbarView: View {
 			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
 			await roomStoreVM.fetchApps()
+			await roomStoreVM.fetchAdminPanelNotifications()
 			if hasCompletedOnboarding {
 				await roomStoreVM.checkForStoreSelfUpdate()
-				await roomStoreVM.fetchAdminPanelNotifications()
 			}
 		}
 		.onChange(of: scenePhase) { newPhase in
-			if newPhase == .active && hasCompletedOnboarding {
+			if newPhase == .active {
 				Task {
-					await roomStoreVM.checkForStoreSelfUpdate()
 					await roomStoreVM.fetchApps()
 					await roomStoreVM.fetchAdminPanelNotifications()
+					if hasCompletedOnboarding {
+						await roomStoreVM.checkForStoreSelfUpdate()
+					}
 				}
 			}
 		}
@@ -376,7 +378,8 @@ struct RoomNotificationCenterView: View {
 				}
 			}
 		}
-		.onAppear {
+		.task {
+			await viewModel.fetchAdminPanelNotifications()
 			viewModel.markAllNotificationsRead()
 		}
 		.sheet(item: $selectedAppFromNotif) { app in
@@ -479,22 +482,31 @@ struct RoomWelcomeOnboardingView: View {
 	@State private var isPreparing = false
 	@State private var didRequestNotifications = false
 
-	private var row1URLs: [String] {
-		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
-		let chunk = Array(urls.prefix(10))
-		return chunk.isEmpty ? Self.fallbackIconsRow1 : chunk
+	private var storeAppIcons: [String] {
+		let urls = viewModel.allApps
+			.map(\.iconURL)
+			.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+			.filter { !$0.isEmpty }
+		var seen = Set<String>()
+		return urls.filter { seen.insert($0).inserted }
 	}
 
-	private var row2URLs: [String] {
-		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
-		let chunk = Array(urls.dropFirst(10).prefix(10))
-		return chunk.isEmpty ? Self.fallbackIconsRow2 : chunk
-	}
-
-	private var row3URLs: [String] {
-		let urls = viewModel.allApps.map(\.iconURL).filter { !$0.isEmpty }
-		let chunk = Array(urls.dropFirst(20).prefix(10))
-		return chunk.isEmpty ? Self.fallbackIconsRow3 : chunk
+	private func iconsForRow(_ rowIndex: Int) -> [String] {
+		let all = storeAppIcons
+		if all.count >= 6 {
+			let strideIcons = all.enumerated().compactMap { idx, url in
+				(idx % 3 == rowIndex) ? url : nil
+			}
+			if strideIcons.count >= 4 {
+				return Array(strideIcons.prefix(14))
+			}
+			return Array(all.prefix(14))
+		}
+		switch rowIndex {
+		case 0: return Self.fallbackIconsRow1
+		case 1: return Self.fallbackIconsRow2
+		default: return Self.fallbackIconsRow3
+		}
 	}
 
 	var body: some View {
@@ -505,9 +517,12 @@ struct RoomWelcomeOnboardingView: View {
 				Spacer(minLength: 40)
 
 				VStack(spacing: 14) {
-					RoomInfiniteIconMarqueeRow(iconURLs: row1URLs, moveLeft: true, speed: 22)
-					RoomInfiniteIconMarqueeRow(iconURLs: row2URLs, moveLeft: false, speed: 18)
-					RoomInfiniteIconMarqueeRow(iconURLs: row3URLs, moveLeft: true, speed: 25)
+					RoomInfiniteIconMarqueeRow(iconURLs: iconsForRow(0), moveLeft: true, speed: 22)
+						.id("row0_\(storeAppIcons.count)")
+					RoomInfiniteIconMarqueeRow(iconURLs: iconsForRow(1), moveLeft: false, speed: 18)
+						.id("row1_\(storeAppIcons.count)")
+					RoomInfiniteIconMarqueeRow(iconURLs: iconsForRow(2), moveLeft: true, speed: 25)
+						.id("row2_\(storeAppIcons.count)")
 				}
 				.overlay(
 					HStack {
@@ -572,7 +587,10 @@ struct RoomWelcomeOnboardingView: View {
 			}
 		}
 		.environment(\.layoutDirection, .rightToLeft)
-		.onAppear {
+		.task {
+			if viewModel.allApps.count <= 1 {
+				await viewModel.fetchApps()
+			}
 			requestNotificationPermissionOnFirstLaunch()
 		}
 	}
@@ -1307,6 +1325,7 @@ class RoomStoreViewModel: ObservableObject {
 	private let feedStorageKey = "Room.savedNotificationFeed"
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
 	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
+	private let githubNotificationsURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/notifications.json"
 	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"
 
 	var unreadNotificationsCount: Int {
@@ -1757,7 +1776,7 @@ class RoomStoreViewModel: ObservableObject {
 
 	private func checkForAppUpdatesAndNewApps(_ fetchedApps: [RoomStoreApp]) {
 		let defaults = UserDefaults.standard
-		let notifEnabled = defaults.bool(forKey: "Room.notifEnabled")
+		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
 		let notifyNew = defaults.object(forKey: "Room.notifNewApp") == nil ? true : defaults.bool(forKey: "Room.notifNewApp")
 		let notifyUpdate = defaults.object(forKey: "Room.notifUpdateApp") == nil ? true : defaults.bool(forKey: "Room.notifUpdateApp")
 
@@ -1802,11 +1821,16 @@ class RoomStoreViewModel: ObservableObject {
 	}
 
 	func fetchAdminPanelNotifications() async {
+		await fetchNotificationsFromEndpoint(githubNotificationsURL)
+		await fetchNotificationsFromEndpoint(adminNotificationsURL)
+	}
+
+	private func fetchNotificationsFromEndpoint(_ endpoint: String) async {
 		let defaults = UserDefaults.standard
-		let notifEnabled = defaults.bool(forKey: "Room.notifEnabled")
+		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
 		let notifyNews = defaults.object(forKey: "Room.notifNews") == nil ? true : defaults.bool(forKey: "Room.notifNews")
 
-		guard let url = URL(string: "\(adminNotificationsURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+		guard let url = URL(string: "\(endpoint)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 
 		do {
 			var req = URLRequest(url: url)
