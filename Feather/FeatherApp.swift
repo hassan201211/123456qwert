@@ -6,21 +6,21 @@
 //
 
 import SwiftUI
+import UIKit
 import AVKit
 import AVFoundation
+import UserNotifications
 
 @main
 struct FeatherApp: App {
 	@UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-	let persistenceController = PersistenceController.shared
-
 	@State private var showSplash = true
 
 	var body: some Scene {
 		WindowGroup {
 			ZStack {
 				TabbarView()
-					.environment(\.managedObjectContext, persistenceController.container.viewContext)
+					.environment(\.managedObjectContext, Storage.shared.context)
 
 				if showSplash {
 					RoomVideoSplashView(resourceName: "intro", fileExtension: "mp4") {
@@ -38,6 +38,33 @@ struct FeatherApp: App {
 	}
 }
 
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+	func application(
+		_ application: UIApplication,
+		didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+	) -> Bool {
+		UNUserNotificationCenter.current().delegate = self
+		return true
+	}
+
+	nonisolated func userNotificationCenter(
+		_ center: UNUserNotificationCenter,
+		willPresent notification: UNNotification,
+		withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+	) {
+		completionHandler([.banner, .sound, .badge])
+	}
+}
+
+final class RoomSplashPlayerViewController: UIViewController {
+	var playerLayer: AVPlayerLayer?
+
+	override func viewDidLayoutSubviews() {
+		super.viewDidLayoutSubviews()
+		playerLayer?.frame = view.bounds
+	}
+}
+
 struct RoomVideoSplashView: UIViewControllerRepresentable {
 	let resourceName: String
 	let fileExtension: String
@@ -47,8 +74,8 @@ struct RoomVideoSplashView: UIViewControllerRepresentable {
 		Coordinator(onFinished: onFinished)
 	}
 
-	func makeUIViewController(context: Context) -> UIViewController {
-		let controller = UIViewController()
+	func makeUIViewController(context: Context) -> RoomSplashPlayerViewController {
+		let controller = RoomSplashPlayerViewController()
 		controller.view.backgroundColor = .black
 
 		guard let videoURL = Bundle.main.url(forResource: resourceName, withExtension: fileExtension) else {
@@ -64,11 +91,11 @@ struct RoomVideoSplashView: UIViewControllerRepresentable {
 		let player = AVPlayer(url: videoURL)
 		let playerLayer = AVPlayerLayer(player: player)
 		playerLayer.videoGravity = .resizeAspectFill
-		playerLayer.frame = UIScreen.main.bounds
+		playerLayer.frame = controller.view.bounds
 		controller.view.layer.addSublayer(playerLayer)
+		controller.playerLayer = playerLayer
 
 		context.coordinator.player = player
-		context.coordinator.playerLayer = playerLayer
 
 		NotificationCenter.default.addObserver(
 			context.coordinator,
@@ -77,7 +104,6 @@ struct RoomVideoSplashView: UIViewControllerRepresentable {
 			object: player.currentItem
 		)
 
-		// مؤقت أمان في حال تعليق الفيديو لأي سبب حتى لا يبقى التطبيق عالقاً
 		DispatchQueue.main.asyncAfter(deadline: .now() + 7.0) {
 			context.coordinator.completeOnce()
 		}
@@ -86,13 +112,12 @@ struct RoomVideoSplashView: UIViewControllerRepresentable {
 		return controller
 	}
 
-	func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
-		context.coordinator.playerLayer?.frame = uiViewController.view.bounds
+	func updateUIViewController(_ uiViewController: RoomSplashPlayerViewController, context: Context) {
+		uiViewController.playerLayer?.frame = uiViewController.view.bounds
 	}
 
 	final class Coordinator: NSObject {
 		var player: AVPlayer?
-		var playerLayer: AVPlayerLayer?
 		private var didComplete = false
 		private let onFinished: () -> Void
 
