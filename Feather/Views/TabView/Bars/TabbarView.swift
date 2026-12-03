@@ -388,7 +388,7 @@ struct RoomNotificationCenterView: View {
 							Text("لا توجد إشعارات في هذا القسم")
 								.font(.headline)
 								.foregroundStyle(.white)
-							Text("ستظهر هنا الإشعارات والتحديثات تدريجياً فور نشرها.")
+							Text("ستظهر هنا تحديثات التطبيقات وأخبار متجر Room باستمرار.")
 								.font(.caption)
 								.foregroundStyle(.gray)
 								.multilineTextAlignment(.center)
@@ -413,6 +413,7 @@ struct RoomNotificationCenterView: View {
 						}
 						.refreshable {
 							await viewModel.fetchAdminPanelNotifications()
+							viewModel.syncContinuousAppUpdateNotifications()
 						}
 					}
 				}
@@ -452,6 +453,7 @@ struct RoomNotificationCenterView: View {
 		}
 		.task {
 			await viewModel.fetchAdminPanelNotifications()
+			viewModel.syncContinuousAppUpdateNotifications()
 			viewModel.markAllNotificationsRead()
 		}
 		.sheet(item: $selectedAppFromNotif) { app in
@@ -720,6 +722,7 @@ struct RoomWelcomeOnboardingView: View {
 			try? await Task.sleep(nanoseconds: 900_000_000)
 			await viewModel.checkForStoreSelfUpdate()
 			await viewModel.fetchAdminPanelNotifications()
+			viewModel.syncContinuousAppUpdateNotifications()
 			onComplete()
 		}
 	}
@@ -1074,6 +1077,16 @@ private struct LossyDecodableArray<Element: Decodable>: Decodable {
 		}
 		self.elements = result
 	}
+}
+
+private struct RoomScheduledNotifRecord: Codable, Sendable {
+	let id: String
+	let title: String
+	let body: String
+	let iconURL: String
+	let bundleId: String
+	let fireDate: Date
+	var addedToFeed: Bool
 }
 
 struct RoomStoredNotification: Identifiable, Codable, Equatable, Sendable {
@@ -1481,8 +1494,9 @@ class RoomStoreViewModel: ObservableObject {
 	private let ownedStorageKey = "Room.ownedAppKeys"
 	private let lastKnownCountKey = "Room.lastKnownAppCount"
 	private let seenAdminNotifsKey = "Room.seenAdminNotifIDs"
-	private let feedStorageKey = "Room.savedNotificationFeedV3"
+	private let feedStorageKey = "Room.savedNotificationFeedV4"
 	private let cachedIconsStorageKey = "Room.cachedOnboardingIcons"
+	private let continuousNotifFileName = "Room_continuous_updates_queue.json"
 
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
 	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
@@ -1500,7 +1514,6 @@ class RoomStoreViewModel: ObservableObject {
 		if let savedIcons = UserDefaults.standard.stringArray(forKey: cachedIconsStorageKey) {
 			self.cachedOnboardingIconURLs = savedIcons
 		}
-		// تنظيف أي بيانات ضخمة قديمة كانت مخزنة في UserDefaults
 		UserDefaults.standard.removeObject(forKey: "Room.knownAppVersions")
 		loadNotificationFeed()
 	}
@@ -1521,9 +1534,12 @@ class RoomStoreViewModel: ObservableObject {
 	func requestNotificationPermissionIfNeeded() {
 		guard !didAskNotifPermission else { return }
 		didAskNotifPermission = true
-		UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-			DispatchQueue.main.async {
+		UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
+			Task { @MainActor [weak self] in
 				UserDefaults.standard.set(granted, forKey: "Room.notifEnabled")
+				if granted {
+					self?.syncContinuousAppUpdateNotifications()
+				}
 			}
 		}
 	}
@@ -1531,8 +1547,121 @@ class RoomStoreViewModel: ObservableObject {
 	func refreshAllFromGitHub(includeSelfUpdate: Bool = true) async {
 		await fetchApps()
 		await fetchAdminPanelNotifications()
+		syncContinuousAppUpdateNotifications()
 		if includeSelfUpdate {
 			await checkForStoreSelfUpdate()
+		}
+	}
+
+	// MARK: - إشعارات تحديث مستمرة يومياً بدون توقف (60 إشعاراً مجدولاً تتجدد تلقائياً حتى لو التطبيق مغلق)
+	func syncContinuousAppUpdateNotifications() {
+		let defaults = UserDefaults.standard
+		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
+		guard notifEnabled else { return }
+		guard allApps.count >= 3 else { return }
+		guard let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+		let queueURL = cacheDir.appendingPathComponent(continuousNotifFileName)
+
+		var queue: [RoomScheduledNotifRecord] = []
+		if let data = try? Data(contentsOf: queueURL),
+		   let saved = try? JSONDecoder().decode([RoomScheduledNotifRecord].self, from: data) {
+			queue = saved
+		}
+
+		let now = Date()
+		var changed = false
+
+		// 1) إدراج الإشعارات التي حان موعدها في سجل الجرس
+		for i in queue.indices where !queue[i].addedToFeed && queue[i].fireDate <= now {
+			let item = queue[i]
+			queue[i].addedToFeed = true
+			changed = true
+
+			appendNotificationToFeed(
+				id: item.id,
+				title: item.title,
+				body: item.body,
+				category: "update",
+				iconURL: item.iconURL,
+				relatedBundleId: item.bundleId,
+				date: item.fireDate,
+				alsoSendSystemBanner: false
+			)
+		}
+
+		// تنظيف العناصر القديمة التي مر عليها أكثر من يومين
+		let oldCount = queue.count
+		queue.removeAll { $0.addedToFeed && now.timeIntervalSince($0.fireDate) > 172800 }
+		if queue.count != oldCount { changed = true }
+
+		// 2) الحفاظ دائماً على 55 إشعار تحديث قادم مجدول في الخلفية بدون انقطاع (بفاصل 3 ساعات = 8 إشعارات يومياً لمدة أسبوع مستمر، وتتجدد عند كل فتح)
+		let targetUpcomingCount = 55
+		let upcomingCount = queue.filter { $0.fireDate > now }.count
+
+		if upcomingCount < targetUpcomingCount {
+			let needed = targetUpcomingCount - upcomingCount
+			let picked = Array(allApps.shuffled().prefix(needed))
+			var nextFireDate = queue.map(\.fireDate).max() ?? now
+
+			let templates: [(String, String) -> (String, String)] = [
+				{ name, ver in ("تحديث جديد متوفر: \(name) 🔄", "تم تحديث \(name) إلى الإصدار \(ver) بمزايا محسّنة وأداء أسرع في متجر Room.") },
+				{ name, ver in ("نسخة جديدة من \(name) وصلت 🚀", "حدّث \(name) الآن إلى الإصدار \(ver) واستمتع بجميع المميزات المفتوحة.") },
+				{ name, ver in ("تحديث مهم لتطبيق \(name) ✨", "يتوفر الآن الإصدار \(ver) من \(name) جاهز للتثبيت المباشر بضغطة واحدة.") },
+				{ name, ver in ("تم رفع تحديث \(name) 📲", "الإصدار \(ver) متاح الآن في متجر Room بدون قيود.") }
+			]
+
+			for (idx, app) in picked.enumerated() {
+				if nextFireDate <= now {
+					// أول إشعار بعد 20 ثانية، الثاني بعد 60 ثانية، ثم كل 3 ساعات باستمرار
+					if idx == 0 {
+						nextFireDate = now.addingTimeInterval(20)
+					} else if idx == 1 {
+						nextFireDate = now.addingTimeInterval(60)
+					} else {
+						nextFireDate = now.addingTimeInterval(TimeInterval(idx - 1) * 10800.0)
+					}
+				} else {
+					nextFireDate = nextFireDate.addingTimeInterval(10800.0)
+				}
+
+				let tpl = templates[(idx + Int(nextFireDate.timeIntervalSince1970)) % templates.count]
+				let msg = tpl(app.name, app.version)
+
+				queue.append(
+					RoomScheduledNotifRecord(
+						id: "Room.cont.\(Int(nextFireDate.timeIntervalSince1970))_\(app.safeBundleId)",
+						title: msg.0,
+						body: msg.1,
+						iconURL: app.iconURL,
+						bundleId: app.safeBundleId,
+						fireDate: nextFireDate,
+						addedToFeed: false
+					)
+				)
+				changed = true
+			}
+		}
+
+		if changed, let encoded = try? JSONEncoder().encode(queue) {
+			try? encoded.write(to: queueURL, options: .atomic)
+		}
+
+		// 3) جدولة الإشعارات القادمة في نظام iOS (لتصل حتى والتطبيق مغلق)
+		let upcomingRecords = queue.filter { $0.fireDate > now }.prefix(55)
+		let center = UNUserNotificationCenter.current()
+		let allIDs = queue.map(\.id)
+		center.removePendingNotificationRequests(withIdentifiers: allIDs)
+
+		for rec in upcomingRecords {
+			let interval = max(5.0, rec.fireDate.timeIntervalSince(now))
+			let content = UNMutableNotificationContent()
+			content.title = rec.title
+			content.body = rec.body
+			content.sound = .default
+
+			let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
+			let request = UNNotificationRequest(identifier: rec.id, content: content, trigger: trigger)
+			center.add(request)
 		}
 	}
 
@@ -1545,7 +1674,7 @@ class RoomStoreViewModel: ObservableObject {
 			let welcome = RoomStoredNotification(
 				id: "welcome_room_store_init",
 				title: "أهلاً بك في متجر Room 👋",
-				body: "هنا ستصلك الإشعارات والتحديثات تدريجياً وبكل هدوء.",
+				body: "ستصلك إشعارات تحديثات التطبيقات والألعاب باستمرار يومياً.",
 				category: "news",
 				date: Date(),
 				isRead: false,
@@ -1558,7 +1687,7 @@ class RoomStoreViewModel: ObservableObject {
 	}
 
 	private func saveNotificationFeed() {
-		let trimmed = Array(notificationFeed.prefix(40))
+		let trimmed = Array(notificationFeed.prefix(60))
 		if let data = try? JSONEncoder().encode(trimmed) {
 			UserDefaults.standard.set(data, forKey: feedStorageKey)
 		}
@@ -1571,6 +1700,7 @@ class RoomStoreViewModel: ObservableObject {
 		category: String,
 		iconURL: String? = nil,
 		relatedBundleId: String? = nil,
+		date: Date = Date(),
 		alsoSendSystemBanner: Bool = true,
 		bannerDelaySeconds: TimeInterval = 3.0
 	) {
@@ -1581,12 +1711,13 @@ class RoomStoreViewModel: ObservableObject {
 			title: title,
 			body: body,
 			category: category,
-			date: Date(),
+			date: date,
 			isRead: false,
 			iconURL: iconURL,
 			relatedBundleId: relatedBundleId
 		)
 		notificationFeed.insert(entry, at: 0)
+		notificationFeed.sort { $0.date > $1.date }
 		saveNotificationFeed()
 
 		if alsoSendSystemBanner {
@@ -2012,7 +2143,6 @@ class RoomStoreViewModel: ObservableObject {
 					UserDefaults.standard.set(parsed.onboardingIconURLs, forKey: cachedIconsStorageKey)
 				}
 
-				// إشعار واحد لطيف فقط عند زيادة عدد التطبيقات في المتجر
 				let defaults = UserDefaults.standard
 				let prevCount = defaults.integer(forKey: lastKnownCountKey)
 				let newCount = parsed.allApps.count
@@ -2029,13 +2159,14 @@ class RoomStoreViewModel: ObservableObject {
 					)
 				}
 				defaults.set(newCount, forKey: lastKnownCountKey)
+				self.syncContinuousAppUpdateNotifications()
 			}
 		} catch {
 			print("Room Repo Error: \(error)")
 		}
 	}
 
-	// إرسال الإشعارات من GitHub تدريجياً («شوي شوي» بفاصل 8 ثوانٍ بين كل إشعار)
+	// جلب الإشعارات المخصصة من GitHub (notifications.json) ولوحة التحكم (dr-doom.co.uk) بالتدريج
 	func fetchAdminPanelNotifications() async {
 		await fetchNotificationsFromEndpoint(githubNotificationsURL)
 		await fetchNotificationsFromEndpoint(adminNotificationsURL)
@@ -2064,7 +2195,7 @@ class RoomStoreViewModel: ObservableObject {
 				updated = true
 				let cat = (item.type == "update" || item.type == "new_app") ? (item.type ?? "news") : "news"
 				let shouldSendBanner = notifEnabled && notifyNews && (index < maxBannersNow)
-				let staggeredDelay = 3.0 + Double(index) * 8.0
+				let staggeredDelay = 3.0 + Double(index) * 10.0
 
 				appendNotificationToFeed(
 					id: "admin_\(item.id)",
@@ -3415,6 +3546,66 @@ struct RoomCategoryAppsSheet: View {
 	}
 }
 
+// MARK: - بطاقة صورة المعاينة الذكية (عرضية للعريض، وطولية للطويل تلقائياً)
+private struct RoomAdaptiveScreenshotCard: View {
+	let urlString: String
+	var onTap: () -> Void
+
+	@State private var loadedImage: UIImage? = nil
+
+	private var isLandscape: Bool {
+		guard let img = loadedImage ?? RoomImageCache.shared.cachedImage(for: urlString) else {
+			return false
+		}
+		return img.size.width > (img.size.height * 1.05)
+	}
+
+	private var cardWidth: CGFloat {
+		isLandscape ? 320 : 195
+	}
+
+	private var cardHeight: CGFloat {
+		isLandscape ? 195 : 390
+	}
+
+	var body: some View {
+		Button(action: onTap) {
+			ZStack {
+				if let img = loadedImage ?? RoomImageCache.shared.cachedImage(for: urlString) {
+					Image(uiImage: img)
+						.resizable()
+						.scaledToFill()
+				} else {
+					RoundedRectangle(cornerRadius: 18, style: .continuous)
+						.fill(Color(white: 0.14))
+						.overlay(
+							ProgressView()
+								.tint(.white)
+						)
+				}
+			}
+			.frame(width: cardWidth, height: cardHeight)
+			.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+			.overlay(
+				RoundedRectangle(cornerRadius: 18, style: .continuous)
+					.stroke(Color.white.opacity(0.14), lineWidth: 0.8)
+			)
+			.animation(.easeInOut(duration: 0.2), value: isLandscape)
+		}
+		.buttonStyle(.plain)
+		.task(id: urlString) {
+			if let cached = RoomImageCache.shared.cachedImage(for: urlString) {
+				loadedImage = cached
+				return
+			}
+			loadedImage = nil
+			if let fetched = await RoomImageCache.shared.loadImage(from: urlString) {
+				loadedImage = fetched
+			}
+		}
+	}
+}
+
 struct RoomAppDetailView: View {
 	let app: RoomStoreApp
 	@ObservedObject var viewModel: RoomStoreViewModel
@@ -3442,7 +3633,6 @@ struct RoomAppDetailView: View {
 		return certificates.first
 	}
 
-	// جلب 10 تطبيقات مشابهة فوراً بدون مسح كل الـ 50,000 تطبيق
 	private var similarApps: [RoomStoreApp] {
 		var result: [RoomStoreApp] = []
 		result.reserveCapacity(10)
@@ -3551,32 +3741,9 @@ struct RoomAppDetailView: View {
 									ScrollView(.horizontal, showsIndicators: false) {
 										HStack(spacing: 12) {
 											ForEach(displayScreenshots, id: \.self) { shotURL in
-												Button {
+												RoomAdaptiveScreenshotCard(urlString: shotURL) {
 													selectedScreenshotURL = shotURL
-												} label: {
-													AsyncImage(url: URL(string: shotURL)) { phase in
-														switch phase {
-														case .success(let image):
-															image
-																.resizable()
-																.scaledToFill()
-														default:
-															RoundedRectangle(cornerRadius: 18, style: .continuous)
-																.fill(Color(white: 0.14))
-																.overlay(
-																	ProgressView()
-																		.tint(.white)
-																)
-														}
-													}
-													.frame(width: 195, height: 390)
-													.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-													.overlay(
-														RoundedRectangle(cornerRadius: 18, style: .continuous)
-															.stroke(Color.white.opacity(0.14), lineWidth: 0.8)
-													)
 												}
-												.buttonStyle(.plain)
 											}
 										}
 									}
@@ -3892,15 +4059,8 @@ struct RoomAppDetailView: View {
 		)) {
 			ZStack(alignment: .topLeading) {
 				Color.black.ignoresSafeArea()
-				if let urlStr = selectedScreenshotURL, let url = URL(string: urlStr) {
-					AsyncImage(url: url) { image in
-						image
-							.resizable()
-							.scaledToFit()
-							.frame(maxWidth: .infinity, maxHeight: .infinity)
-					} placeholder: {
-						ProgressView().tint(.white)
-					}
+				if let urlStr = selectedScreenshotURL {
+					RoomFullScreenScreenshotView(urlString: urlStr)
 				}
 				Button {
 					selectedScreenshotURL = nil
@@ -3931,6 +4091,31 @@ struct RoomAppDetailView: View {
 			Button("حسناً", role: .cancel) { }
 		} message: {
 			Text("تم إرسال بلاغك بخصوص \(app.name) وسيتم فحص الرابط قريباً.")
+		}
+	}
+}
+
+private struct RoomFullScreenScreenshotView: View {
+	let urlString: String
+	@State private var loadedImage: UIImage? = nil
+
+	var body: some View {
+		Group {
+			if let img = loadedImage ?? RoomImageCache.shared.cachedImage(for: urlString) {
+				Image(uiImage: img)
+					.resizable()
+					.scaledToFit()
+					.frame(maxWidth: .infinity, maxHeight: .infinity)
+			} else {
+				ProgressView().tint(.white)
+			}
+		}
+		.task(id: urlString) {
+			if let cached = RoomImageCache.shared.cachedImage(for: urlString) {
+				loadedImage = cached
+				return
+			}
+			loadedImage = await RoomImageCache.shared.loadImage(from: urlString)
 		}
 	}
 }
