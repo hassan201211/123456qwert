@@ -124,20 +124,13 @@ struct TabbarView: View {
 			Self.applyOptimalInstallDefaults()
 			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
-			await roomStoreVM.fetchApps()
-			await roomStoreVM.fetchAdminPanelNotifications()
-			if hasCompletedOnboarding {
-				await roomStoreVM.checkForStoreSelfUpdate()
-			}
+			roomStoreVM.requestNotificationPermissionIfNeeded()
+			await roomStoreVM.refreshAllFromGitHub(includeSelfUpdate: hasCompletedOnboarding)
 		}
 		.onChange(of: scenePhase) { newPhase in
 			if newPhase == .active {
 				Task {
-					await roomStoreVM.fetchApps()
-					await roomStoreVM.fetchAdminPanelNotifications()
-					if hasCompletedOnboarding {
-						await roomStoreVM.checkForStoreSelfUpdate()
-					}
+					await roomStoreVM.refreshAllFromGitHub(includeSelfUpdate: hasCompletedOnboarding)
 				}
 			}
 		}
@@ -342,6 +335,9 @@ struct RoomNotificationCenterView: View {
 							.padding(.horizontal, 16)
 							.padding(.bottom, 30)
 						}
+						.refreshable {
+							await viewModel.fetchAdminPanelNotifications()
+						}
 					}
 				}
 			}
@@ -475,37 +471,74 @@ private struct RoomNotificationCardRow: View {
 	}
 }
 
+// MARK: - شاشة الترحيب (3 أشرطة متحركة بأيقونات تطبيقات المتجر الحقيقية)
 struct RoomWelcomeOnboardingView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	var onComplete: () -> Void
 
 	@State private var isPreparing = false
-	@State private var didRequestNotifications = false
 
-	private var storeAppIcons: [String] {
-		let urls = viewModel.allApps
+	private struct OnboardingTile: Identifiable, Hashable {
+		let id: String
+		let url: String
+		let fallbackIcon: String
+		let color: Color
+	}
+
+	private var resolvedIconURLs: [String] {
+		let liveURLs = viewModel.allApps
 			.map(\.iconURL)
 			.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
 			.filter { !$0.isEmpty }
 		var seen = Set<String>()
-		return urls.filter { seen.insert($0).inserted }
+		let uniqueLive = liveURLs.filter { seen.insert($0).inserted }
+		if uniqueLive.count >= 6 {
+			return uniqueLive
+		}
+		let cached = viewModel.cachedOnboardingIconURLs
+		if cached.count >= 6 {
+			return cached
+		}
+		return uniqueLive
 	}
 
-	private func iconsForRow(_ rowIndex: Int) -> [String] {
-		let all = storeAppIcons
-		if all.count >= 6 {
-			let strideIcons = all.enumerated().compactMap { idx, url in
-				(idx % 3 == rowIndex) ? url : nil
+	private func tilesForRow(_ rowIndex: Int) -> [OnboardingTile] {
+		let palette: [(String, Color)] = [
+			("music.note", Color(red: 0.96, green: 0.26, blue: 0.42)),
+			("camera.fill", Color(red: 0.88, green: 0.25, blue: 0.58)),
+			("play.rectangle.fill", Color(red: 0.92, green: 0.18, blue: 0.18)),
+			("gamecontroller.fill", Color(red: 0.95, green: 0.55, blue: 0.15)),
+			("sparkles", Color(red: 0.52, green: 0.36, blue: 0.95)),
+			("bolt.fill", Color(red: 0.14, green: 0.72, blue: 0.62)),
+			("message.fill", Color(red: 0.18, green: 0.78, blue: 0.40)),
+			("paintbrush.fill", Color(red: 0.22, green: 0.58, blue: 0.96)),
+			("film.fill", Color(red: 0.78, green: 0.30, blue: 0.88)),
+			("wand.and.stars", Color(red: 0.96, green: 0.70, blue: 0.16))
+		]
+
+		let urls = resolvedIconURLs
+		if !urls.isEmpty {
+			var rowURLs = urls.enumerated().compactMap { idx, u in
+				(idx % 3 == rowIndex) ? u : nil
 			}
-			if strideIcons.count >= 4 {
-				return Array(strideIcons.prefix(14))
+			if rowURLs.count < 8 {
+				var cursor = rowIndex
+				while rowURLs.count < 8 {
+					rowURLs.append(urls[cursor % urls.count])
+					cursor += 1
+				}
 			}
-			return Array(all.prefix(14))
+			let limited = Array(rowURLs.prefix(12))
+			return limited.enumerated().map { idx, u in
+				let style = palette[(idx + rowIndex * 3) % palette.count]
+				return OnboardingTile(id: "\(rowIndex)_\(idx)_\(u)", url: u, fallbackIcon: style.0, color: style.1)
+			}
 		}
-		switch rowIndex {
-		case 0: return Self.fallbackIconsRow1
-		case 1: return Self.fallbackIconsRow2
-		default: return Self.fallbackIconsRow3
+
+		// في حال أول جزء من الثانية قبل وصول الإنترنت: أيقونات ملونة جاهزة بدل المربعات الفارغة
+		return (0..<10).map { idx in
+			let style = palette[(idx + rowIndex * 3) % palette.count]
+			return OnboardingTile(id: "placeholder_\(rowIndex)_\(idx)", url: "", fallbackIcon: style.0, color: style.1)
 		}
 	}
 
@@ -517,12 +550,12 @@ struct RoomWelcomeOnboardingView: View {
 				Spacer(minLength: 40)
 
 				VStack(spacing: 14) {
-					RoomInfiniteIconMarqueeRow(iconURLs: iconsForRow(0), moveLeft: true, speed: 22)
-						.id("row0_\(storeAppIcons.count)")
-					RoomInfiniteIconMarqueeRow(iconURLs: iconsForRow(1), moveLeft: false, speed: 18)
-						.id("row1_\(storeAppIcons.count)")
-					RoomInfiniteIconMarqueeRow(iconURLs: iconsForRow(2), moveLeft: true, speed: 25)
-						.id("row2_\(storeAppIcons.count)")
+					RoomInfiniteIconMarqueeRow(tiles: tilesForRow(0), moveLeft: true, speed: 24)
+						.id("marquee_row_0_\(resolvedIconURLs.count)")
+					RoomInfiniteIconMarqueeRow(tiles: tilesForRow(1), moveLeft: false, speed: 20)
+						.id("marquee_row_1_\(resolvedIconURLs.count)")
+					RoomInfiniteIconMarqueeRow(tiles: tilesForRow(2), moveLeft: true, speed: 27)
+						.id("marquee_row_2_\(resolvedIconURLs.count)")
 				}
 				.overlay(
 					HStack {
@@ -588,21 +621,9 @@ struct RoomWelcomeOnboardingView: View {
 		}
 		.environment(\.layoutDirection, .rightToLeft)
 		.task {
+			viewModel.requestNotificationPermissionIfNeeded()
 			if viewModel.allApps.count <= 1 {
 				await viewModel.fetchApps()
-			}
-			requestNotificationPermissionOnFirstLaunch()
-		}
-	}
-
-	private func requestNotificationPermissionOnFirstLaunch() {
-		guard !didRequestNotifications else { return }
-		didRequestNotifications = true
-		DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-			UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-				DispatchQueue.main.async {
-					UserDefaults.standard.set(granted, forKey: "Room.notifEnabled")
-				}
 			}
 		}
 	}
@@ -617,76 +638,84 @@ struct RoomWelcomeOnboardingView: View {
 			if viewModel.allApps.count <= 1 {
 				await viewModel.fetchApps()
 			}
-			try? await Task.sleep(nanoseconds: 1_500_000_000)
+			try? await Task.sleep(nanoseconds: 1_200_000_000)
 			await viewModel.checkForStoreSelfUpdate()
 			await viewModel.fetchAdminPanelNotifications()
 			onComplete()
 		}
 	}
 
-	private static let fallbackIconsRow1: [String] = [
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.zhiliaoapp.musically.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.picsart.studio.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.camerasideas.InstaShot.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.adobe.lrmobilephone.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.locket.Locket.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.alightcreative.motion.png"
-	]
+	private struct RoomInfiniteIconMarqueeRow: View {
+		let tiles: [OnboardingTile]
+		let moveLeft: Bool
+		let speed: Double
 
-	private static let fallbackIconsRow2: [String] = [
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.gingerlabs.Notability.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.duolingo.DuolingoMobile.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.kinemaster.kios.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.firecore.infuse.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/co.visualsupply.cam.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.lightricks.Facetune2.png"
-	]
+		@State private var animateOffset = false
 
-	private static let fallbackIconsRow3: [String] = [
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.elevateapp.elevate.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.impalastudios.pianofree.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.readdle.PDFExpert5.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.campmobile.snow.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.lightricks.Enlight-Video.png",
-		"https://raw.githubusercontent.com/apptesters-org/AppTesters_Repo/main/icons/com.readdle.ReaddleDocsIPad.png"
-	]
-}
+		private var repeatedTiles: [OnboardingTile] {
+			tiles + tiles + tiles
+		}
 
-private struct RoomInfiniteIconMarqueeRow: View {
-	let iconURLs: [String]
-	let moveLeft: Bool
-	let speed: Double
+		private var singleSetWidth: CGFloat {
+			CGFloat(max(1, tiles.count)) * 78.0
+		}
 
-	@State private var animateOffset = false
-
-	private var repeatedList: [String] {
-		iconURLs + iconURLs + iconURLs
-	}
-
-	private var singleSetWidth: CGFloat {
-		CGFloat(max(1, iconURLs.count)) * 78.0
-	}
-
-	var body: some View {
-		GeometryReader { _ in
-			HStack(spacing: 14) {
-				ForEach(Array(repeatedList.enumerated()), id: \.offset) { _, urlStr in
-					RoomAppIconView(urlString: urlStr, size: 64, radius: 16)
+		var body: some View {
+			GeometryReader { _ in
+				HStack(spacing: 14) {
+					ForEach(Array(repeatedTiles.enumerated()), id: \.offset) { _, tile in
+						Group {
+							if !tile.url.isEmpty, let validURL = URL(string: tile.url) {
+								AsyncImage(url: validURL) { phase in
+									switch phase {
+									case .success(let image):
+										image
+											.resizable()
+											.scaledToFill()
+									default:
+										fallbackTileView(tile)
+									}
+								}
+							} else {
+								fallbackTileView(tile)
+							}
+						}
+						.frame(width: 64, height: 64)
+						.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 						.overlay(
 							RoundedRectangle(cornerRadius: 16, style: .continuous)
-								.stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+								.stroke(Color.white.opacity(0.14), lineWidth: 0.8)
 						)
+					}
+				}
+				.fixedSize(horizontal: true, vertical: false)
+				.offset(x: animateOffset ? (moveLeft ? -singleSetWidth : 0) : (moveLeft ? 0 : -singleSetWidth))
+				.onAppear {
+					animateOffset = false
+					DispatchQueue.main.async {
+						withAnimation(.linear(duration: speed).repeatForever(autoreverses: false)) {
+							animateOffset = true
+						}
+					}
 				}
 			}
-			.offset(x: animateOffset ? (moveLeft ? -singleSetWidth : 0) : (moveLeft ? 0 : -singleSetWidth))
-			.onAppear {
-				withAnimation(.linear(duration: speed).repeatForever(autoreverses: false)) {
-					animateOffset = true
-				}
+			.frame(height: 66)
+			.clipped()
+			.environment(\.layoutDirection, .leftToRight)
+		}
+
+		private func fallbackTileView(_ tile: OnboardingTile) -> some View {
+			ZStack {
+				LinearGradient(
+					colors: [tile.color, tile.color.opacity(0.55)],
+					startPoint: .topLeading,
+					endPoint: .bottomTrailing
+				)
+				Image(systemName: tile.fallbackIcon)
+					.font(.system(size: 26, weight: .bold))
+					.foregroundStyle(.white)
 			}
 		}
-		.frame(height: 66)
-		.clipped()
 	}
 }
 
@@ -1289,6 +1318,7 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var ownedKeys: Set<String> = []
 	@Published var fetchedScreenshotsByBundle: [String: [String]] = [:]
 	@Published var notificationFeed: [RoomStoredNotification] = []
+	@Published var cachedOnboardingIconURLs: [String] = []
 	@Published var isLoading = false
 
 	@Published var activeApp: RoomStoreApp? = nil
@@ -1315,6 +1345,7 @@ class RoomStoreViewModel: ObservableObject {
 	private var storeUpdateTimer: Timer? = nil
 	private var installMonitorTask: Task<Void, Never>? = nil
 	private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+	private var didAskNotifPermission = false
 
 	private var activeStatusVM: InstallerStatusViewModel? = nil
 	private var activeServerInstaller: ServerInstaller? = nil
@@ -1323,6 +1354,8 @@ class RoomStoreViewModel: ObservableObject {
 	private let knownVersionsKey = "Room.knownAppVersions"
 	private let seenAdminNotifsKey = "Room.seenAdminNotifIDs"
 	private let feedStorageKey = "Room.savedNotificationFeed"
+	private let cachedIconsStorageKey = "Room.cachedOnboardingIcons"
+
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
 	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
 	private let githubNotificationsURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/notifications.json"
@@ -1336,7 +1369,28 @@ class RoomStoreViewModel: ObservableObject {
 		if let saved = UserDefaults.standard.array(forKey: ownedStorageKey) as? [String] {
 			self.ownedKeys = Set(saved)
 		}
+		if let savedIcons = UserDefaults.standard.stringArray(forKey: cachedIconsStorageKey) {
+			self.cachedOnboardingIconURLs = savedIcons
+		}
 		loadNotificationFeed()
+	}
+
+	func requestNotificationPermissionIfNeeded() {
+		guard !didAskNotifPermission else { return }
+		didAskNotifPermission = true
+		UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+			DispatchQueue.main.async {
+				UserDefaults.standard.set(granted, forKey: "Room.notifEnabled")
+			}
+		}
+	}
+
+	func refreshAllFromGitHub(includeSelfUpdate: Bool = true) async {
+		await fetchApps()
+		await fetchAdminPanelNotifications()
+		if includeSelfUpdate {
+			await checkForStoreSelfUpdate()
+		}
 	}
 
 	private func loadNotificationFeed() {
@@ -1348,7 +1402,7 @@ class RoomStoreViewModel: ObservableObject {
 			let welcome = RoomStoredNotification(
 				id: "welcome_room_store_init",
 				title: "أهلاً بك في متجر Room 👋",
-				body: "هنا ستصلك جميع الإشعارات الفورية عند تحديث أي تطبيق، إضافة تطبيقات جديدة، أو نشر أخبار وإعلانات المتجر.",
+				body: "هنا ستصلك جميع الإشعارات الفورية من GitHub عند تحديث أي تطبيق، إضافة تطبيقات جديدة، أو نشر أخبار المتجر.",
 				category: "news",
 				date: Date(),
 				isRead: false,
@@ -1469,12 +1523,13 @@ class RoomStoreViewModel: ObservableObject {
 			if !remoteInfo.downloadURL.isEmpty,
 			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
 				self.availableStoreUpdate = remoteInfo
+				let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
 				appendNotificationToFeed(
 					id: "store_update_\(remoteInfo.version)",
 					title: remoteInfo.title ?? "تحديث جديد لمتجر Room (\(remoteInfo.version)) 🚀",
 					body: remoteInfo.message ?? "يتوفر إصدار جديد من متجر Room بمميزات وحماية أقوى.",
 					category: "update",
-					alsoSendSystemBanner: false
+					alsoSendSystemBanner: notifEnabled
 				)
 			} else if !isUpdatingStore {
 				self.availableStoreUpdate = nil
@@ -1678,9 +1733,11 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
+	// 10 بطاقات كبيرة في صفحة اليوم (التواصل والوسائط أولاً ثم استكمال العدد إلى 10 من باقي التطبيقات)
 	var todayFeatured: [RoomStoreApp] {
-		let socialOrMedia = allApps.filter { $0.subCategory == "social" || $0.subCategory == "media" }
-		return socialOrMedia.isEmpty ? Array(allApps.prefix(4)) : Array(socialOrMedia.prefix(4))
+		let preferred = allApps.filter { $0.subCategory == "social" || $0.subCategory == "media" }
+		let others = allApps.filter { $0.subCategory != "social" && $0.subCategory != "media" }
+		return Array((preferred + others).prefix(10))
 	}
 
 	var gamesList: [RoomStoreApp] {
@@ -1767,6 +1824,14 @@ class RoomStoreViewModel: ObservableObject {
 			}
 			if !uniqueApps.isEmpty {
 				self.allApps = uniqueApps
+
+				// حفظ روابط أيقونات تطبيقات المتجر لعرضها فوراً في الأشرطة المتحركة
+				let iconList = Array(uniqueApps.map(\.iconURL).filter { !$0.isEmpty }.prefix(36))
+				if !iconList.isEmpty {
+					self.cachedOnboardingIconURLs = iconList
+					UserDefaults.standard.set(iconList, forKey: cachedIconsStorageKey)
+				}
+
 				self.checkForAppUpdatesAndNewApps(uniqueApps)
 			}
 		} catch {
@@ -2249,6 +2314,7 @@ class RoomStoreViewModel: ObservableObject {
 	static let featuredStarterApps: [RoomStoreApp] = [instagramBeeApp]
 }
 
+// MARK: - واجهة اليوم (10 بطاقات كبيرة فقط بدون أبرز الألعاب وأبرز التطبيقات)
 struct RoomTodayView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@State private var selectedApp: RoomStoreApp? = nil
@@ -2257,7 +2323,7 @@ struct RoomTodayView: View {
 
 	var body: some View {
 		ScrollView(showsIndicators: false) {
-			VStack(alignment: .leading, spacing: 22) {
+			VStack(alignment: .leading, spacing: 20) {
 				HStack(alignment: .center) {
 					Text("اليوم")
 						.font(.system(size: 26, weight: .heavy))
@@ -2281,6 +2347,7 @@ struct RoomTodayView: View {
 					)
 				}
 				.padding(.horizontal, 16)
+				.padding(.top, 8)
 
 				VStack(spacing: 20) {
 					ForEach(viewModel.todayFeatured) { app in
@@ -2293,61 +2360,12 @@ struct RoomTodayView: View {
 					}
 				}
 				.padding(.horizontal, 16)
-
-				if !viewModel.gamesList.isEmpty {
-					VStack(alignment: .leading, spacing: 14) {
-						HStack(spacing: 4) {
-							Text("أبرز الألعاب")
-								.font(.title2.bold())
-								.foregroundStyle(.white)
-							Image(systemName: "chevron.left")
-								.font(.headline.bold())
-								.foregroundStyle(.gray)
-						}
-						.padding(.horizontal)
-
-						VStack(spacing: 12) {
-							ForEach(viewModel.gamesList.prefix(4)) { game in
-								RoomStoreAppRow(
-									app: game,
-									viewModel: viewModel,
-									onOpenDetail: { selectedApp = game },
-									onInstallTap: { viewModel.enqueueOrStartInstall(app: game) }
-								)
-								.padding(.horizontal)
-							}
-						}
-					}
-				}
-
-				if !viewModel.appsList.isEmpty {
-					VStack(alignment: .leading, spacing: 14) {
-						HStack(spacing: 4) {
-							Text("أبرز التطبيقات")
-								.font(.title2.bold())
-								.foregroundStyle(.white)
-							Image(systemName: "chevron.left")
-								.font(.headline.bold())
-								.foregroundStyle(.gray)
-						}
-						.padding(.horizontal)
-
-						VStack(spacing: 12) {
-							ForEach(viewModel.appsList.prefix(6)) { app in
-								RoomStoreAppRow(
-									app: app,
-									viewModel: viewModel,
-									onOpenDetail: { selectedApp = app },
-									onInstallTap: { viewModel.enqueueOrStartInstall(app: app) }
-								)
-								.padding(.horizontal)
-							}
-						}
-					}
-				}
 			}
-			.padding(.top, 10)
+			.padding(.top, 6)
 			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
+		}
+		.refreshable {
+			await viewModel.refreshAllFromGitHub()
 		}
 		.background(Color.black.ignoresSafeArea())
 		.environment(\.layoutDirection, .rightToLeft)
@@ -4064,22 +4082,25 @@ struct RoomAppIconView: View {
 	let radius: CGFloat
 
 	var body: some View {
-		AsyncImage(url: URL(string: urlString)) { image in
-			image.resizable().scaledToFill()
-		} placeholder: {
-			RoundedRectangle(cornerRadius: radius, style: .continuous)
-				.fill(
-					LinearGradient(
-						colors: [Color(white: 0.22), Color(white: 0.12)],
-						startPoint: .topLeading,
-						endPoint: .bottomTrailing
+		AsyncImage(url: URL(string: urlString)) { phase in
+			switch phase {
+			case .success(let image):
+				image.resizable().scaledToFill()
+			default:
+				RoundedRectangle(cornerRadius: radius, style: .continuous)
+					.fill(
+						LinearGradient(
+							colors: [Color(white: 0.22), Color(white: 0.12)],
+							startPoint: .topLeading,
+							endPoint: .bottomTrailing
+						)
 					)
-				)
-				.overlay(
-					Image(systemName: "app.fill")
-						.font(.system(size: size * 0.42))
-						.foregroundStyle(.white.opacity(0.85))
-				)
+					.overlay(
+						Image(systemName: "app.fill")
+							.font(.system(size: size * 0.42))
+							.foregroundStyle(.white.opacity(0.85))
+					)
+			}
 		}
 		.frame(width: size, height: size)
 		.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
