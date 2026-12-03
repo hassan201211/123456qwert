@@ -25,11 +25,23 @@ jobs:
           rm -rf ~/Library/Caches/org.swift.swiftpm
           rm -rf .build
 
+      - name: Configure Room Launch Screen & Name
+        run: |
+          find Feather -maxdepth 4 -name "Info.plist" -print0 | while IFS= read -r -d '' plist; do
+            for key in UILaunchScreen UILaunchScreen~iphone UILaunchScreen~ipad UILaunchStoryboardName UILaunchStoryboardName~iphone UILaunchStoryboardName~ipad UILaunchImages UILaunchImageFile; do
+              /usr/libexec/PlistBuddy -c "Delete :$key" "$plist" 2>/dev/null || true
+            done
+            /usr/libexec/PlistBuddy -c "Add :UILaunchScreen dict" "$plist"
+            /usr/libexec/PlistBuddy -c "Add :UILaunchScreen:UIImageRespectsSafeAreaInsets bool false" "$plist"
+            /usr/libexec/PlistBuddy -c "Delete :UIUserInterfaceStyle" "$plist" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :UIUserInterfaceStyle string Dark" "$plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Room" "$plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Room" "$plist"
+          done
+
       - name: Build
-        run: | 
+        run: |
           agvtool new-version -all ${{ github.run_number }}
-          
-          # البناء مع تحديد مسار مخرجات ثابت (build) حتى نندل مكان التطبيق
+
           xcodebuild clean build \
             -project Feather.xcodeproj \
             -scheme Feather \
@@ -39,23 +51,42 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=NO \
             CONFIGURATION_BUILD_DIR="$PWD/build"
-            
-          # تجهيز مجلد الـ Payload
+
           mkdir -p _build/Payload
-          
-          echo "البحث عن التطبيق..."
-          # البحث في المسار اللي حددناه فوك
+
           APP_PATH=$(find "$PWD/build" -name "Room.app" -o -name "Feather.app" | head -n 1)
-          
           if [ -z "$APP_PATH" ]; then
-            echo "Error: Could not find .app file. تأكد من نجاح عملية xcodebuild."
+            echo "Error: Could not find .app file."
             exit 1
           fi
-          
-          echo "تم العثور على التطبيق في: $APP_PATH"
+
           cp -r "$APP_PATH" _build/Payload/
-          
-          # ضغط التطبيق باسم Room.ipa
+
+          COPIED_APP=$(find _build/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -n "$COPIED_APP" ]; then
+            # حذف أي ملفات شاشة إقلاع (Storyboard/Nib) تحمل شعار الريشة
+            find "$COPIED_APP" -iname "*Launch*.storyboardc" -exec rm -rf {} + 2>/dev/null || true
+            find "$COPIED_APP" -iname "*Launch*.nib" -exec rm -rf {} + 2>/dev/null || true
+
+            # حذف جميع مفاتيح شاشة الإقلاع القديمة وتثبيت شاشة إقلاع داكنة نظيفة
+            for key in UILaunchScreen UILaunchScreen~iphone UILaunchScreen~ipad UILaunchStoryboardName UILaunchStoryboardName~iphone UILaunchStoryboardName~ipad UILaunchImages UILaunchImageFile; do
+              /usr/libexec/PlistBuddy -c "Delete :$key" "$COPIED_APP/Info.plist" 2>/dev/null || true
+            done
+            /usr/libexec/PlistBuddy -c "Add :UILaunchScreen dict" "$COPIED_APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Add :UILaunchScreen:UIImageRespectsSafeAreaInsets bool false" "$COPIED_APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Delete :UIUserInterfaceStyle" "$COPIED_APP/Info.plist" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :UIUserInterfaceStyle string Dark" "$COPIED_APP/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Room" "$COPIED_APP/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Room" "$COPIED_APP/Info.plist"
+
+            if [ -f "Feather/intro.mp4" ]; then
+              cp "Feather/intro.mp4" "$COPIED_APP/intro.mp4"
+              echo "تم نسخ Feather/intro.mp4 داخل التطبيق بنجاح"
+            elif [ -f "intro.mp4" ]; then
+              cp "intro.mp4" "$COPIED_APP/intro.mp4"
+              echo "تم نسخ intro.mp4 داخل التطبيق بنجاح"
+            fi
+          fi
+
           mkdir -p packages
           cd _build
           zip -r ../packages/Room.ipa Payload
