@@ -13,6 +13,82 @@ import UserNotifications
 import NimbleViews
 import IDeviceSwift
 
+// MARK: - RoomAPI (ربط مباشر مع لوحة تحكم dr-doom.co.uk)
+final class RoomAPI {
+	static let shared = RoomAPI()
+	let baseURL = "https://dr-doom.co.uk"
+
+	struct AppUpdateResponse: Decodable {
+		let hasUpdate: Bool
+		let version: String
+		let mandatory: Bool
+		let notes: String
+		let installUrl: String
+	}
+
+	struct NotificationItem: Decodable {
+		let id: String
+		let title: String
+		let body: String
+		let link: String?
+		let sent_at: String
+	}
+
+	struct NotificationsResponse: Decodable {
+		let count: Int
+		let notifications: [NotificationItem]
+	}
+
+	// 1) فحص تحديث تطبيق المتجر وإظهار نافذة التحديث تلقائياً
+	func checkForUpdate(in vc: UIViewController) {
+		let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+		guard let url = URL(string: "\(baseURL)/api/app-update/?version=\(current)") else { return }
+		URLSession.shared.dataTask(with: url) { data, _, _ in
+			guard let data = data,
+				  let res = try? JSONDecoder().decode(AppUpdateResponse.self, from: data),
+				  res.hasUpdate else { return }
+			DispatchQueue.main.async {
+				let alert = UIAlertController(
+					title: "🚀 تحديث جديد متوفر (v\(res.version))",
+					message: res.notes.isEmpty ? "يتوفر إصدار جديد من التطبيق." : res.notes,
+					preferredStyle: .alert
+				)
+				alert.addAction(UIAlertAction(title: "تحديث الآن", style: .default) { _ in
+					if let u = URL(string: res.installUrl) { UIApplication.shared.open(u) }
+				})
+				if !res.mandatory {
+					alert.addAction(UIAlertAction(title: "لاحقاً", style: .cancel))
+				}
+				vc.present(alert, animated: true)
+			}
+		}.resume()
+	}
+
+	// 2) جلب الإشعارات العامة والخاصة بهذا الجهاز (UDID)
+	func fetchNotifications(udid: String, completion: @escaping ([NotificationItem]) -> Void) {
+		let encodedUDID = udid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? udid
+		guard let url = URL(string: "\(baseURL)/api/notifications/?udid=\(encodedUDID)") else { return }
+		URLSession.shared.dataTask(with: url) { data, _, _ in
+			guard let data = data,
+				  let res = try? JSONDecoder().decode(NotificationsResponse.self, from: data) else { return }
+			DispatchQueue.main.async { completion(res.notifications) }
+		}.resume()
+	}
+
+	// 3) ربط جهاز الآيفون بـ OneSignal Push ID لإشعارات شاشة القفل
+	func registerPush(udid: String, oneSignalId: String) {
+		guard let url = URL(string: "\(baseURL)/api/register-push/") else { return }
+		var req = URLRequest(url: url)
+		req.httpMethod = "POST"
+		req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+		req.httpBody = try? JSONSerialization.data(withJSONObject: [
+			"udid": udid,
+			"onesignal_id": oneSignalId
+		])
+		URLSession.shared.dataTask(with: req).resume()
+	}
+}
+
 // MARK: - تنسيق الأرقام (50,000) وكاش الصور الخفيف لمنع اللاك والكراش
 enum RoomNumberFormatter {
 	private static let formatter: NumberFormatter = {
@@ -704,7 +780,7 @@ struct RoomWelcomeOnboardingView: View {
 		.task {
 			viewModel.requestNotificationPermissionIfNeeded()
 			if viewModel.allApps.count <= 1 {
-				await viewModel.fetchApps()
+				await viewModel.refreshAllFromGitHub(includeSelfUpdate: false)
 			}
 		}
 	}
@@ -720,6 +796,9 @@ struct RoomWelcomeOnboardingView: View {
 				await viewModel.fetchApps()
 			}
 			try? await Task.sleep(nanoseconds: 900_000_000)
+			await viewModel.fetchStoreConfigFromAdminPanel()
+			await viewModel.fetchTodayCardsFromAdminPanel()
+			await viewModel.fetchAppsFromAdminAPI()
 			await viewModel.checkForStoreSelfUpdate()
 			await viewModel.fetchAdminPanelNotifications()
 			viewModel.syncContinuousAppUpdateNotifications()
@@ -1108,6 +1187,36 @@ struct RoomStoreUpdateInfo: Codable, Equatable, Sendable {
 	let forceUpdate: Bool?
 }
 
+struct RoomRemoteStoreConfig: Decodable, Sendable {
+	let storeName: String?
+	let accentColor: String?
+	let primaryColor: String?
+	let announcement: String?
+	let sections: [String]?
+
+	enum CodingKeys: String, CodingKey {
+		case storeName, store_name
+		case accentColor, accent_color
+		case primaryColor, primary_color
+		case announcement, message
+		case sections, categories
+	}
+
+	init(from decoder: Decoder) throws {
+		let c = try decoder.container(keyedBy: CodingKeys.self)
+		self.storeName = (try? c.decode(String.self, forKey: .storeName))
+			?? (try? c.decode(String.self, forKey: .store_name))
+		self.accentColor = (try? c.decode(String.self, forKey: .accentColor))
+			?? (try? c.decode(String.self, forKey: .accent_color))
+		self.primaryColor = (try? c.decode(String.self, forKey: .primaryColor))
+			?? (try? c.decode(String.self, forKey: .primary_color))
+		self.announcement = (try? c.decode(String.self, forKey: .announcement))
+			?? (try? c.decode(String.self, forKey: .message))
+		self.sections = (try? c.decode([String].self, forKey: .sections))
+			?? (try? c.decode([String].self, forKey: .categories))
+	}
+}
+
 struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 	let id: String
 	let name: String
@@ -1131,9 +1240,13 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 	let downloadURL: String
 
 	enum CodingKeys: String, CodingKey {
-		case name, type, bundleID, bundleIdentifier, version, versionDate, fullDate
-		case size, down, downloadURL, localizedDescription, icon, iconURL
-		case banner, bannerURL, screenshotURLs, screenshots, screenshot, images, previews
+		case name, title, subtitle, type, bundleID, bundleIdentifier, bundle_id
+		case version, versionDate, fullDate
+		case size, down, downloadURL, download_url, ipa_url, localizedDescription
+		case icon, iconURL, icon_url
+		case banner, bannerURL, banner_url, image
+		case screenshotURLs, screenshots, screenshot, images, previews
+		case category, subCategory, sub_category, badge
 	}
 
 	init(
@@ -1205,9 +1318,11 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 
 		let rawBundle = (try? c.decode(String.self, forKey: .bundleIdentifier))
 			?? (try? c.decode(String.self, forKey: .bundleID))
+			?? (try? c.decode(String.self, forKey: .bundle_id))
 			?? UUID().uuidString
 
-		let rawName = (try? c.decode(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+		let rawName = ((try? c.decode(String.self, forKey: .name))
+			?? (try? c.decode(String.self, forKey: .title)))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 		let resolvedName = rawName.isEmpty ? (rawBundle.components(separatedBy: ".").last ?? "تطبيق معدل") : rawName
 
 		let rawVersion: String
@@ -1226,7 +1341,9 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 
 		let d1 = try? c.decode(String.self, forKey: .downloadURL)
 		let d2 = try? c.decode(String.self, forKey: .down)
-		let resolvedDownload = d1 ?? d2 ?? ""
+		let d3 = try? c.decode(String.self, forKey: .download_url)
+		let d4 = try? c.decode(String.self, forKey: .ipa_url)
+		let resolvedDownload = d1 ?? d2 ?? d3 ?? d4 ?? ""
 
 		self.id = "\(rawBundle)_\(rawVersion)_\(rawFullDate)_\(resolvedDownload.hashValue)"
 		self.name = resolvedName
@@ -1235,7 +1352,9 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 		self.updatedAt = rawDate
 		self.downloadURL = resolvedDownload
 
-		let rawDesc = (try? c.decode(String.self, forKey: .localizedDescription)) ?? ""
+		let rawDesc = (try? c.decode(String.self, forKey: .localizedDescription))
+			?? (try? c.decode(String.self, forKey: .subtitle))
+			?? ""
 		let arabicDesc = Self.localizeModDescription(rawDesc)
 		self.subtitle = arabicDesc
 		self.description = "\(arabicDesc) • الإصدار \(rawVersion) (آخر تحديث \(rawDate)). جاهز للتثبيت المباشر بدون قيود."
@@ -1265,6 +1384,10 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 			appType = 1
 		}
 
+		let explicitCategory = (try? c.decode(String.self, forKey: .category))?.lowercased()
+		let explicitSubCategory = ((try? c.decode(String.self, forKey: .subCategory))
+			?? (try? c.decode(String.self, forKey: .sub_category)))?.lowercased()
+
 		let lower = "\(resolvedName) \(rawBundle)".lowercased()
 
 		let gameKeywords = ["game", "piano", "gta", "minecraft", "8ball", "pool", "sudoku", "wordscape", "guesser", "elevate", "chess", "roblox", "pubg", "simcity"]
@@ -1272,10 +1395,12 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 		let mediaKeywords = ["photo", "camera", "video", "picsart", "inshot", "vsco", "lightroom", "lrmobile", "epik", "polish", "dazz", "proccd", "remini", "videoleap", "premiere", "kinemaster", "vlog", "lut", "infuse", "b612", "soda", "foodie", "peachy", "prequel", "bazaart", "facetune"]
 		let designKeywords = ["notability", "collanote", "goodnotes", "alight", "fresco", "sketch", "draw", "pixel", "color", "mockup", "animock", "scrl", "canva", "noteplan", "drafts"]
 
-		let isGame = (appType == 2) || gameKeywords.contains(where: { lower.contains($0) })
+		let isGame = (explicitCategory == "games") || (appType == 2) || gameKeywords.contains(where: { lower.contains($0) })
 		self.category = isGame ? "games" : "apps"
 
-		if isGame {
+		if let sub = explicitSubCategory, !sub.isEmpty {
+			self.subCategory = sub
+		} else if isGame {
 			self.subCategory = "games"
 		} else if socialKeywords.contains(where: { lower.contains($0) }) {
 			self.subCategory = "social"
@@ -1288,6 +1413,7 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 		}
 
 		self.iconURL = (try? c.decode(String.self, forKey: .iconURL))
+			?? (try? c.decode(String.self, forKey: .icon_url))
 			?? (try? c.decode(String.self, forKey: .icon))
 			?? ""
 
@@ -1300,13 +1426,18 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 		self.screenshotURLs = decodedScreenshots.filter { !$0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty }
 
 		let b1 = try? c.decode(String.self, forKey: .bannerURL)
-		let b2 = try? c.decode(String.self, forKey: .banner)
-		let decodedBanner = b1 ?? b2 ?? self.screenshotURLs.first
+		let b2 = try? c.decode(String.self, forKey: .banner_url)
+		let b3 = try? c.decode(String.self, forKey: .banner)
+		let b4 = try? c.decode(String.self, forKey: .image)
+		let decodedBanner = b1 ?? b2 ?? b3 ?? b4 ?? self.screenshotURLs.first
 		self.bannerURL = (decodedBanner?.isEmpty == false) ? decodedBanner : self.iconURL
 
+		let customCardTitle = (try? c.decode(String.self, forKey: .title))?.trimmingCharacters(in: .whitespacesAndNewlines)
+		let customCardSub = (try? c.decode(String.self, forKey: .subtitle))?.trimmingCharacters(in: .whitespacesAndNewlines)
+
 		self.featured = nil
-		self.featuredTitle = resolvedName
-		self.featuredSubtitle = arabicDesc
+		self.featuredTitle = (customCardTitle?.isEmpty == false) ? customCardTitle : resolvedName
+		self.featuredSubtitle = (customCardSub?.isEmpty == false) ? customCardSub : arabicDesc
 		self.minIOS = "iOS 15.0+"
 		self.downloads = "1.2K"
 		self.languages = "متعدد اللغات"
@@ -1353,6 +1484,37 @@ struct RoomStoreRepo: Decodable, Sendable {
 		self.name = try? c.decode(String.self, forKey: .name)
 		let lossy = try c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .apps)
 		self.apps = lossy.elements
+	}
+}
+
+private struct RoomFlexibleAppsEnvelope: Decodable, Sendable {
+	let apps: [RoomStoreApp]
+
+	enum CodingKeys: String, CodingKey {
+		case apps, cards, today, results, items, data
+	}
+
+	init(from decoder: Decoder) throws {
+		if let direct = try? LossyDecodableArray<RoomStoreApp>(from: decoder) {
+			self.apps = direct.elements
+			return
+		}
+		let c = try decoder.container(keyedBy: CodingKeys.self)
+		if let a = try? c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .apps) {
+			self.apps = a.elements
+		} else if let a = try? c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .cards) {
+			self.apps = a.elements
+		} else if let a = try? c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .today) {
+			self.apps = a.elements
+		} else if let a = try? c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .results) {
+			self.apps = a.elements
+		} else if let a = try? c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .items) {
+			self.apps = a.elements
+		} else if let a = try? c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .data) {
+			self.apps = a.elements
+		} else {
+			self.apps = []
+		}
 	}
 }
 
@@ -1453,6 +1615,7 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var gamesList: [RoomStoreApp] = []
 	@Published var todayFeatured: [RoomStoreApp] = []
 	@Published var appsBySubCategory: [String: [RoomStoreApp]] = [:]
+	@Published var remoteStoreConfig: RoomRemoteStoreConfig? = nil
 
 	@Published var favoriteIDs: Set<String> = []
 	@Published var ownedKeys: Set<String> = []
@@ -1487,6 +1650,7 @@ class RoomStoreViewModel: ObservableObject {
 	private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 	private var didAskNotifPermission = false
 	private var isFetchingApps = false
+	private var hasCustomTodayCardsFromPanel = false
 
 	private var activeStatusVM: InstallerStatusViewModel? = nil
 	private var activeServerInstaller: ServerInstaller? = nil
@@ -1498,10 +1662,31 @@ class RoomStoreViewModel: ObservableObject {
 	private let cachedIconsStorageKey = "Room.cachedOnboardingIcons"
 	private let continuousNotifFileName = "Room_continuous_updates_queue.json"
 
+	// MARK: - روابط لوحة تحكم dr-doom.co.uk الثمانية + روابط GitHub الاحتياطية
+	private let adminBaseURL = "https://dr-doom.co.uk"
+	private let adminUnifiedRepoURL = "https://dr-doom.co.uk/apps.json"                     // 1) السورس الموحد
+	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"        // 2) إشعارات تطبيق Room
+	private let adminStoreConfigURL = "https://dr-doom.co.uk/api/app-config/"                // 3) إعدادات المتجر والألوان والأقسام
+	private let adminTodayCardsURL = "https://dr-doom.co.uk/api/today/"                      // 4) بطاقات تبويب اليوم
+	private let adminAppsListURL = "https://dr-doom.co.uk/api/apps/"                         // 5) قائمة التطبيقات والأقسام
+	private let adminAppUpdateURL = "https://dr-doom.co.uk/api/app-update/"                  // 6) فحص تحديث تطبيق المتجر
+	private let adminUDIDNotificationsURL = "https://dr-doom.co.uk/api/notifications/"       // 7) الإشعارات العامة والخاصة (UDID)
+	private let adminRegisterPushURL = "https://dr-doom.co.uk/api/register-push/"            // 8) تسجيل Push Token للجهاز
+
+	// روابط GitHub الاحتياطية (تعمل تلقائياً إذا تعذر الوصول للوحة التحكم)
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
 	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
 	private let githubNotificationsURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/notifications.json"
-	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"
+
+	var resolvedDeviceUDID: String {
+		let defaults = UserDefaults.standard
+		for key in ["Room.deviceUDID", "device_udid", "udid", "UDID"] {
+			if let val = defaults.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+				return val
+			}
+		}
+		return UIDevice.current.identifierForVendor?.uuidString ?? ""
+	}
 
 	var unreadNotificationsCount: Int {
 		notificationFeed.filter { !$0.isRead }.count
@@ -1545,11 +1730,92 @@ class RoomStoreViewModel: ObservableObject {
 	}
 
 	func refreshAllFromGitHub(includeSelfUpdate: Bool = true) async {
+		registerDevicePushTokenIfPossible()
+		await fetchStoreConfigFromAdminPanel()
 		await fetchApps()
+		await fetchAppsFromAdminAPI()
+		await fetchTodayCardsFromAdminPanel()
 		await fetchAdminPanelNotifications()
 		syncContinuousAppUpdateNotifications()
 		if includeSelfUpdate {
 			await checkForStoreSelfUpdate()
+		}
+	}
+
+	// 8) تسجيل Push Token / OneSignal ID للجهاز في لوحة التحكم
+	func registerDevicePushTokenIfPossible(oneSignalId: String? = nil) {
+		let defaults = UserDefaults.standard
+		let udid = resolvedDeviceUDID
+		let token = oneSignalId
+			?? defaults.string(forKey: "Room.oneSignalPlayerId")
+			?? defaults.string(forKey: "onesignal_id")
+			?? defaults.string(forKey: "push_token")
+			?? ""
+
+		guard !udid.isEmpty, !token.isEmpty else { return }
+		RoomAPI.shared.registerPush(udid: udid, oneSignalId: token)
+	}
+
+	// 3) جلب إعدادات المتجر والألوان وشريط الأقسام من لوحة التحكم
+	func fetchStoreConfigFromAdminPanel() async {
+		guard let url = URL(string: "\(adminStoreConfigURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let config = try JSONDecoder().decode(RoomRemoteStoreConfig.self, from: data)
+			self.remoteStoreConfig = config
+		} catch {
+		}
+	}
+
+	// 4) جلب بطاقات تبويب اليوم من لوحة التحكم (/api/today/)
+	func fetchTodayCardsFromAdminPanel() async {
+		guard let url = URL(string: "\(adminTodayCardsURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let decoded = try JSONDecoder().decode(RoomFlexibleAppsEnvelope.self, from: data)
+			if !decoded.apps.isEmpty {
+				self.hasCustomTodayCardsFromPanel = true
+				self.todayFeatured = decoded.apps
+			}
+		} catch {
+		}
+	}
+
+	// 5) جلب قائمة التطبيقات والأقسام من لوحة التحكم (/api/apps/)
+	func fetchAppsFromAdminAPI() async {
+		guard let url = URL(string: "\(adminAppsListURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
+		do {
+			var req = URLRequest(url: url)
+			req.cachePolicy = .reloadIgnoringLocalCacheData
+			let (data, _) = try await URLSession.shared.data(for: req)
+			let decoded = try JSONDecoder().decode(RoomFlexibleAppsEnvelope.self, from: data)
+			guard !decoded.apps.isEmpty else { return }
+
+			var existingIDs = Set(self.allApps.map(\.id))
+			var mergedAll = self.allApps
+			var mergedApps = self.appsList
+			var mergedGames = self.gamesList
+			var mergedSub = self.appsBySubCategory
+
+			for item in decoded.apps where existingIDs.insert(item.id).inserted {
+				mergedAll.insert(item, at: 0)
+				if item.category == "games" {
+					mergedGames.insert(item, at: 0)
+				} else {
+					mergedApps.insert(item, at: 0)
+					mergedSub[item.subCategory, default: []].insert(item, at: 0)
+				}
+			}
+
+			self.allApps = mergedAll
+			self.appsList = mergedApps
+			self.gamesList = mergedGames
+			self.appsBySubCategory = mergedSub
+		} catch {
 		}
 	}
 
@@ -1786,14 +2052,47 @@ class RoomStoreViewModel: ObservableObject {
 		fetchedScreenshotsByBundle[key] = resolvedURLs
 	}
 
+	// 6) فحص تحديث تطبيق المتجر من لوحة التحكم (/api/app-update/?version=...) مع احتياطي GitHub
 	func checkForStoreSelfUpdate() async {
+		let installedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+		let encodedVersion = installedVersion.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? installedVersion
+
+		if let adminURL = URL(string: "\(adminAppUpdateURL)?version=\(encodedVersion)&t=\(Int(Date().timeIntervalSince1970))") {
+			do {
+				var req = URLRequest(url: adminURL)
+				req.cachePolicy = .reloadIgnoringLocalCacheData
+				let (data, _) = try await URLSession.shared.data(for: req)
+				let res = try JSONDecoder().decode(RoomAPI.AppUpdateResponse.self, from: data)
+				if res.hasUpdate && !res.installUrl.isEmpty {
+					let mapped = RoomStoreUpdateInfo(
+						version: res.version,
+						title: "🚀 تحديث جديد متوفر (v\(res.version))",
+						message: res.notes.isEmpty ? "يتوفر إصدار جديد من التطبيق بمميزات أفضل وحماية أقوى." : res.notes,
+						downloadURL: res.installUrl,
+						forceUpdate: res.mandatory
+					)
+					self.availableStoreUpdate = mapped
+					let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
+					appendNotificationToFeed(
+						id: "store_update_\(res.version)",
+						title: mapped.title ?? "تحديث جديد لمتجر Room (\(res.version)) 🚀",
+						body: mapped.message ?? "يتوفر إصدار جديد من متجر Room.",
+						category: "update",
+						alsoSendSystemBanner: notifEnabled,
+						bannerDelaySeconds: 4.0
+					)
+					return
+				}
+			} catch {
+			}
+		}
+
 		guard let url = URL(string: "\(storeSelfUpdateURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 		do {
 			var req = URLRequest(url: url)
 			req.cachePolicy = .reloadIgnoringLocalCacheData
 			let (data, _) = try await URLSession.shared.data(for: req)
 			let remoteInfo = try JSONDecoder().decode(RoomStoreUpdateInfo.self, from: data)
-			let installedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
 
 			if !remoteInfo.downloadURL.isEmpty,
 			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
@@ -2054,7 +2353,7 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// تحميل وتصنيف 50,000+ تطبيق في الخلفية بدون أي تجميد للواجهة
+	// 1) تحميل وتصنيف 50,000+ تطبيق من السورس الموحد (dr-doom.co.uk/apps.json) مع احتياطي GitHub
 	func fetchApps() async {
 		guard !isFetchingApps else { return }
 		isFetchingApps = true
@@ -2064,112 +2363,164 @@ class RoomStoreViewModel: ObservableObject {
 			let starter = Self.featuredStarterApps
 			allApps = starter
 			appsList = starter
-			todayFeatured = starter
+			if !hasCustomTodayCardsFromPanel {
+				todayFeatured = starter
+			}
 		}
 
-		guard let url = URL(string: "\(defaultRepoURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 		isLoading = true
 		defer { isLoading = false }
+
+		let candidateURLs = [adminUnifiedRepoURL, defaultRepoURL]
+		for repoBase in candidateURLs {
+			guard let url = URL(string: "\(repoBase)?t=\(Int(Date().timeIntervalSince1970))") else { continue }
+			do {
+				var req = URLRequest(url: url)
+				req.cachePolicy = .reloadIgnoringLocalCacheData
+				let (data, _) = try await URLSession.shared.data(for: req)
+
+				let parsed: ParsedRepoPayload = try await Task.detached(priority: .userInitiated) {
+					let repo = try JSONDecoder().decode(RoomStoreRepo.self, from: data)
+					var seenIDs = Set<String>()
+					seenIDs.reserveCapacity(repo.apps.count)
+
+					var uniqueApps: [RoomStoreApp] = []
+					uniqueApps.reserveCapacity(repo.apps.count)
+
+					var appsBucket: [RoomStoreApp] = []
+					var gamesBucket: [RoomStoreApp] = []
+					var subBuckets: [String: [RoomStoreApp]] = [:]
+					var preferredToday: [RoomStoreApp] = []
+					var fallbackToday: [RoomStoreApp] = []
+					var iconURLs: [String] = []
+					var seenIcons = Set<String>()
+
+					for app in repo.apps {
+						if !seenIDs.insert(app.id).inserted {
+							continue
+						}
+						uniqueApps.append(app)
+
+						if app.category == "games" {
+							gamesBucket.append(app)
+						} else {
+							appsBucket.append(app)
+							subBuckets[app.subCategory, default: []].append(app)
+						}
+
+						if preferredToday.count < 10 && (app.subCategory == "social" || app.subCategory == "media") {
+							preferredToday.append(app)
+						} else if fallbackToday.count < 10 {
+							fallbackToday.append(app)
+						}
+
+						if iconURLs.count < 36 {
+							let ic = app.iconURL.trimmingCharacters(in: .whitespacesAndNewlines)
+							if !ic.isEmpty && seenIcons.insert(ic).inserted {
+								iconURLs.append(ic)
+							}
+						}
+					}
+
+					let today = Array((preferredToday + fallbackToday).prefix(10))
+
+					return ParsedRepoPayload(
+						allApps: uniqueApps,
+						appsList: appsBucket,
+						gamesList: gamesBucket,
+						todayFeatured: today,
+						appsBySubCategory: subBuckets,
+						onboardingIconURLs: iconURLs
+					)
+				}.value
+
+				if !parsed.allApps.isEmpty {
+					self.allApps = parsed.allApps
+					self.appsList = parsed.appsList
+					self.gamesList = parsed.gamesList
+					if !self.hasCustomTodayCardsFromPanel {
+						self.todayFeatured = parsed.todayFeatured
+					}
+					self.appsBySubCategory = parsed.appsBySubCategory
+
+					if !parsed.onboardingIconURLs.isEmpty {
+						self.cachedOnboardingIconURLs = parsed.onboardingIconURLs
+						UserDefaults.standard.set(parsed.onboardingIconURLs, forKey: cachedIconsStorageKey)
+					}
+
+					let defaults = UserDefaults.standard
+					let prevCount = defaults.integer(forKey: lastKnownCountKey)
+					let newCount = parsed.allApps.count
+					if prevCount > 0 && newCount > prevCount {
+						let added = newCount - prevCount
+						let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
+						appendNotificationToFeed(
+							id: "repo_count_\(newCount)",
+							title: "تطبيقات جديدة في متجر Room 🆕",
+							body: "تمت إضافة \(RoomNumberFormatter.format(added)) تطبيق جديد، ليصبح الإجمالي \(RoomNumberFormatter.format(newCount)) تطبيق.",
+							category: "new_app",
+							alsoSendSystemBanner: notifEnabled,
+							bannerDelaySeconds: 5.0
+						)
+					}
+					defaults.set(newCount, forKey: lastKnownCountKey)
+					self.syncContinuousAppUpdateNotifications()
+					return
+				}
+			} catch {
+				print("Room Repo Error (\(repoBase)): \(error)")
+			}
+		}
+	}
+
+	// 2 & 7) جلب الإشعارات المخصصة من لوحة التحكم (notifications_api.php + /api/notifications/?udid=...) + GitHub
+	func fetchAdminPanelNotifications() async {
+		await fetchUDIDTargetedNotificationsFromAdminPanel()
+		await fetchNotificationsFromEndpoint(adminNotificationsURL)
+		await fetchNotificationsFromEndpoint(githubNotificationsURL)
+	}
+
+	// 7) جلب الإشعارات العامة والخاصة حسب UDID (/api/notifications/?udid=...)
+	private func fetchUDIDTargetedNotificationsFromAdminPanel() async {
+		let defaults = UserDefaults.standard
+		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
+		let notifyNews = defaults.object(forKey: "Room.notifNews") == nil ? true : defaults.bool(forKey: "Room.notifNews")
+
+		let udid = resolvedDeviceUDID
+		let encodedUDID = udid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? udid
+		guard let url = URL(string: "\(adminUDIDNotificationsURL)?udid=\(encodedUDID)&t=\(Int(Date().timeIntervalSince1970))") else { return }
 
 		do {
 			var req = URLRequest(url: url)
 			req.cachePolicy = .reloadIgnoringLocalCacheData
 			let (data, _) = try await URLSession.shared.data(for: req)
+			let decoded = try JSONDecoder().decode(RoomAPI.NotificationsResponse.self, from: data)
 
-			let parsed: ParsedRepoPayload = try await Task.detached(priority: .userInitiated) {
-				let repo = try JSONDecoder().decode(RoomStoreRepo.self, from: data)
-				var seenIDs = Set<String>()
-				seenIDs.reserveCapacity(repo.apps.count)
+			var seenIDs = Set(defaults.stringArray(forKey: seenAdminNotifsKey) ?? [])
+			var updated = false
+			let unseen = decoded.notifications.filter { !seenIDs.contains("udid_\($0.id)") }
 
-				var uniqueApps: [RoomStoreApp] = []
-				uniqueApps.reserveCapacity(repo.apps.count)
+			for (index, item) in unseen.enumerated() {
+				seenIDs.insert("udid_\(item.id)")
+				updated = true
+				let shouldSendBanner = notifEnabled && notifyNews && (index < 3)
+				let staggeredDelay = 3.0 + Double(index) * 8.0
 
-				var appsBucket: [RoomStoreApp] = []
-				var gamesBucket: [RoomStoreApp] = []
-				var subBuckets: [String: [RoomStoreApp]] = [:]
-				var preferredToday: [RoomStoreApp] = []
-				var fallbackToday: [RoomStoreApp] = []
-				var iconURLs: [String] = []
-				var seenIcons = Set<String>()
-
-				for app in repo.apps {
-					if !seenIDs.insert(app.id).inserted {
-						continue
-					}
-					uniqueApps.append(app)
-
-					if app.category == "games" {
-						gamesBucket.append(app)
-					} else {
-						appsBucket.append(app)
-						subBuckets[app.subCategory, default: []].append(app)
-					}
-
-					if preferredToday.count < 10 && (app.subCategory == "social" || app.subCategory == "media") {
-						preferredToday.append(app)
-					} else if fallbackToday.count < 10 {
-						fallbackToday.append(app)
-					}
-
-					if iconURLs.count < 36 {
-						let ic = app.iconURL.trimmingCharacters(in: .whitespacesAndNewlines)
-						if !ic.isEmpty && seenIcons.insert(ic).inserted {
-							iconURLs.append(ic)
-						}
-					}
-				}
-
-				let today = Array((preferredToday + fallbackToday).prefix(10))
-
-				return ParsedRepoPayload(
-					allApps: uniqueApps,
-					appsList: appsBucket,
-					gamesList: gamesBucket,
-					todayFeatured: today,
-					appsBySubCategory: subBuckets,
-					onboardingIconURLs: iconURLs
+				appendNotificationToFeed(
+					id: "admin_udid_\(item.id)",
+					title: item.title,
+					body: item.body,
+					category: "news",
+					alsoSendSystemBanner: shouldSendBanner,
+					bannerDelaySeconds: staggeredDelay
 				)
-			}.value
+			}
 
-			if !parsed.allApps.isEmpty {
-				self.allApps = parsed.allApps
-				self.appsList = parsed.appsList
-				self.gamesList = parsed.gamesList
-				self.todayFeatured = parsed.todayFeatured
-				self.appsBySubCategory = parsed.appsBySubCategory
-
-				if !parsed.onboardingIconURLs.isEmpty {
-					self.cachedOnboardingIconURLs = parsed.onboardingIconURLs
-					UserDefaults.standard.set(parsed.onboardingIconURLs, forKey: cachedIconsStorageKey)
-				}
-
-				let defaults = UserDefaults.standard
-				let prevCount = defaults.integer(forKey: lastKnownCountKey)
-				let newCount = parsed.allApps.count
-				if prevCount > 0 && newCount > prevCount {
-					let added = newCount - prevCount
-					let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
-					appendNotificationToFeed(
-						id: "repo_count_\(newCount)",
-						title: "تطبيقات جديدة في متجر Room 🆕",
-						body: "تمت إضافة \(RoomNumberFormatter.format(added)) تطبيق جديد، ليصبح الإجمالي \(RoomNumberFormatter.format(newCount)) تطبيق.",
-						category: "new_app",
-						alsoSendSystemBanner: notifEnabled,
-						bannerDelaySeconds: 5.0
-					)
-				}
-				defaults.set(newCount, forKey: lastKnownCountKey)
-				self.syncContinuousAppUpdateNotifications()
+			if updated {
+				defaults.set(Array(seenIDs), forKey: seenAdminNotifsKey)
 			}
 		} catch {
-			print("Room Repo Error: \(error)")
 		}
-	}
-
-	// جلب الإشعارات المخصصة من GitHub (notifications.json) ولوحة التحكم (dr-doom.co.uk) بالتدريج
-	func fetchAdminPanelNotifications() async {
-		await fetchNotificationsFromEndpoint(githubNotificationsURL)
-		await fetchNotificationsFromEndpoint(adminNotificationsURL)
 	}
 
 	private func fetchNotificationsFromEndpoint(_ endpoint: String) async {
