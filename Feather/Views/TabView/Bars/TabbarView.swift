@@ -902,11 +902,14 @@ struct RoomHiddenWebInstallerView: UIViewRepresentable {
 	}
 }
 
+// MARK: - واجهة تحديث المتجر (ستايل أزرق احترافي + زر أبيض + شريط نسبة مئوية + إجباري أو لاحقاً)
 struct RoomSelfUpdateView: View {
 	let updateInfo: RoomStoreUpdateInfo
 	@ObservedObject var viewModel: RoomStoreViewModel
 	let certificate: CertificatePair?
 	let context: NSManagedObjectContext
+
+	@State private var spinGears = false
 
 	private var percentInt: Int {
 		Int(min(max(viewModel.storeUpdateProgress * 100, 0), 100))
@@ -914,62 +917,196 @@ struct RoomSelfUpdateView: View {
 
 	var body: some View {
 		ZStack {
-			Color.black.ignoresSafeArea()
-
-			RadialGradient(
-				colors: [Color.accentColor.opacity(0.22), Color.clear],
-				center: .top,
-				startRadius: 20,
-				endRadius: 340
+			LinearGradient(
+				colors: [
+					Color(red: 0.25, green: 0.64, blue: 0.98),
+					Color(red: 0.14, green: 0.55, blue: 0.96),
+					Color(red: 0.09, green: 0.48, blue: 0.92)
+				],
+				startPoint: .top,
+				endPoint: .bottom
 			)
 			.ignoresSafeArea()
 
-			VStack(spacing: 24) {
-				Spacer()
+			Circle()
+				.fill(Color.white.opacity(0.08))
+				.frame(width: 420, height: 420)
+				.offset(x: -110, y: -260)
 
+			Circle()
+				.fill(Color.white.opacity(0.06))
+				.frame(width: 340, height: 340)
+				.offset(x: 130, y: -150)
+
+			VStack(spacing: 18) {
+				Spacer(minLength: 16)
+
+				// الرسم التوضيحي للهاتف والتروس المتحركة
 				ZStack {
-					Circle()
-						.fill(Color.accentColor.opacity(0.14))
-						.frame(width: 112, height: 112)
+					Image(systemName: "gearshape.fill")
+						.font(.system(size: 54))
+						.foregroundStyle(Color(red: 0.08, green: 0.20, blue: 0.42).opacity(0.55))
+						.rotationEffect(.degrees(spinGears ? 360 : 0))
+						.offset(x: 84, y: -86)
 
-					Circle()
-						.fill(
-							LinearGradient(
-								colors: [Color.accentColor, Color(red: 0.05, green: 0.68, blue: 0.92)],
-								startPoint: .topLeading,
-								endPoint: .bottomTrailing
-							)
+					Image(systemName: "gearshape.fill")
+						.font(.system(size: 62))
+						.foregroundStyle(Color.white.opacity(0.35))
+						.rotationEffect(.degrees(spinGears ? -360 : 0))
+						.offset(x: 92, y: -32)
+
+					ForEach(0..<8, id: \.self) { idx in
+						Circle()
+							.fill(Color(red: 0.07, green: 0.22, blue: 0.45).opacity(0.65))
+							.frame(width: 11, height: 11)
+							.offset(y: -48)
+							.rotationEffect(.degrees(Double(idx) * 28 - 35))
+							.offset(x: -82, y: -22)
+					}
+
+					// مجسم الآيفون الأبيض
+					RoundedRectangle(cornerRadius: 28, style: .continuous)
+						.fill(Color.white)
+						.frame(width: 168, height: 270)
+						.shadow(color: Color.black.opacity(0.16), radius: 22, y: 12)
+						.overlay(
+							VStack(spacing: 12) {
+								Capsule()
+									.fill(Color(red: 0.20, green: 0.58, blue: 0.96))
+									.frame(width: 54, height: 8)
+									.padding(.top, 6)
+
+								HStack {
+									Image(systemName: "line.3.horizontal")
+										.font(.caption)
+										.foregroundStyle(Color.gray.opacity(0.45))
+									Spacer()
+									Image(systemName: "house")
+										.font(.caption)
+										.foregroundStyle(Color.gray.opacity(0.45))
+								}
+								.padding(.horizontal, 16)
+
+								Spacer()
+
+								ZStack {
+									Circle()
+										.fill(Color(red: 0.20, green: 0.58, blue: 0.96).opacity(0.14))
+										.frame(width: 62, height: 62)
+
+									Image(systemName: viewModel.storeUpdateReadyToPrompt ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath")
+										.font(.system(size: 28, weight: .bold))
+										.foregroundStyle(Color(red: 0.14, green: 0.55, blue: 0.96))
+										.rotationEffect(.degrees(viewModel.isUpdatingStore && !viewModel.storeUpdateReadyToPrompt && spinGears ? 360 : 0))
+								}
+
+								Text("تحديث")
+									.font(.system(size: 13, weight: .heavy))
+									.foregroundStyle(Color(red: 0.12, green: 0.22, blue: 0.38))
+
+								Capsule()
+									.fill(Color.gray.opacity(0.18))
+									.frame(width: 105, height: 4)
+
+								Capsule()
+									.fill(Color(red: 0.42, green: 0.68, blue: 0.96))
+									.frame(width: 82, height: 22)
+									.overlay(
+										Text("تحديث")
+											.font(.system(size: 10, weight: .bold))
+											.foregroundStyle(.white)
+									)
+									.padding(.bottom, 18)
+							}
 						)
-						.frame(width: 74, height: 74)
-						.shadow(color: Color.accentColor.opacity(0.45), radius: 16, y: 6)
 
-					Image(systemName: "arrow.up")
-						.font(.system(size: 32, weight: .bold))
-						.foregroundStyle(.black)
+					// نبتة جانبية مطابقة للتصميم
+					VStack(spacing: 0) {
+						Image(systemName: "leaf.fill")
+							.font(.system(size: 26))
+							.foregroundStyle(Color(red: 0.12, green: 0.46, blue: 0.85))
+						RoundedRectangle(cornerRadius: 4)
+							.fill(Color(red: 0.06, green: 0.20, blue: 0.38))
+							.frame(width: 28, height: 26)
+					}
+					.offset(x: -96, y: 108)
+				}
+				.frame(height: 280)
+				.onAppear {
+					withAnimation(.linear(duration: 10).repeatForever(autoreverses: false)) {
+						spinGears = true
+					}
 				}
 
+				// كبسولة رقم الإصدار
 				Text("الإصدار: \(updateInfo.version)")
-					.font(.caption.bold())
-					.foregroundStyle(Color.accentColor)
-					.padding(.horizontal, 14)
-					.padding(.vertical, 6)
-					.background(Color.accentColor.opacity(0.16))
+					.font(.subheadline.bold())
+					.foregroundStyle(.white)
+					.padding(.horizontal, 18)
+					.padding(.vertical, 7)
+					.background(Color.white.opacity(0.24))
 					.clipShape(Capsule())
 
-				VStack(spacing: 12) {
-					Text(updateInfo.title ?? "تحديث جديد متاح! 🚀")
-						.font(.system(size: 28, weight: .heavy))
+				// عنوان ووصف التحديث
+				VStack(spacing: 10) {
+					Text(updateInfo.title ?? "تحديث جديد متاح")
+						.font(.system(size: 30, weight: .heavy))
 						.foregroundStyle(.white)
 						.multilineTextAlignment(.center)
 
-					Text(updateInfo.message ?? "يتوفر الآن إصدار جديد من التطبيق بمميزات أفضل وحماية أقوى. يرجى التحديث فوراً للاستمرار في استخدام التطبيق بشكل سليم.")
-						.font(.subheadline)
-						.foregroundStyle(Color.white.opacity(0.75))
+					Text(updateInfo.message ?? "تحديث جديد للمتجر بمميزات أفضل وحماية أقوى وسرعة في التثبيت")
+						.font(.subheadline.weight(.medium))
+						.foregroundStyle(Color.white.opacity(0.92))
 						.multilineTextAlignment(.center)
 						.lineSpacing(6)
-						.padding(.horizontal, 26)
+						.padding(.horizontal, 28)
 				}
 
+				// شريط النسبة المئوية يظهر فوق الزر أثناء التحميل والتوقيع
+				if viewModel.isUpdatingStore {
+					VStack(spacing: 10) {
+						HStack(spacing: 8) {
+							ProgressView()
+								.tint(.white)
+								.scaleEffect(0.85)
+
+							Text(viewModel.storeUpdateStageText)
+								.font(.caption.bold())
+								.foregroundStyle(.white)
+
+							Spacer()
+
+							Text("\(percentInt)%")
+								.font(.system(.subheadline, design: .monospaced).bold())
+								.foregroundStyle(.white)
+						}
+
+						GeometryReader { geo in
+							ZStack(alignment: .leading) {
+								Capsule()
+									.fill(Color.white.opacity(0.28))
+									.frame(height: 9)
+
+								Capsule()
+									.fill(Color.white)
+									.frame(width: max(14, geo.size.width * viewModel.storeUpdateProgress), height: 9)
+									.animation(.easeOut(duration: 0.25), value: viewModel.storeUpdateProgress)
+							}
+						}
+						.frame(height: 9)
+					}
+					.padding(14)
+					.background(Color.black.opacity(0.18))
+					.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+					.overlay(
+						RoundedRectangle(cornerRadius: 16, style: .continuous)
+							.stroke(Color.white.opacity(0.28), lineWidth: 0.8)
+					)
+					.padding(.horizontal, 28)
+					.transition(.move(edge: .bottom).combined(with: .opacity))
+				}
+
+				// الشريط الأبيض (زر التحديث الرئيسي)
 				Button {
 					if viewModel.storeUpdateReadyToPrompt {
 						viewModel.reopenNativeInstallPrompt()
@@ -984,102 +1121,44 @@ struct RoomSelfUpdateView: View {
 					HStack(spacing: 10) {
 						if viewModel.isUpdatingStore && !viewModel.storeUpdateReadyToPrompt {
 							ProgressView()
-								.tint(.black)
+								.tint(Color(red: 0.10, green: 0.50, blue: 0.94))
 						} else {
-							Image(systemName: "arrow.down.circle.fill")
+							Image(systemName: viewModel.storeUpdateReadyToPrompt ? "checkmark.circle.fill" : "arrow.down.circle.fill")
 								.font(.title3)
 						}
 
-						Text(viewModel.storeUpdateReadyToPrompt ? "تأكيد التثبيت الآن" : (viewModel.isUpdatingStore ? "جارِ التحديث..." : "حدّث الآن"))
+						Text(viewModel.storeUpdateReadyToPrompt ? "تأكيد التثبيت الآن" : (viewModel.isUpdatingStore ? "جاري التحديث \(percentInt)%..." : "تحديث"))
 							.font(.headline.bold())
 					}
-					.foregroundStyle(.black)
+					.foregroundStyle(Color(red: 0.10, green: 0.48, blue: 0.92))
 					.frame(maxWidth: .infinity)
 					.frame(height: 54)
-					.background(
-						LinearGradient(
-							colors: [Color.accentColor, Color(red: 0.12, green: 0.78, blue: 0.96)],
-							startPoint: .leading,
-							endPoint: .trailing
-						)
-					)
+					.background(Color.white)
 					.clipShape(Capsule())
-					.shadow(color: Color.accentColor.opacity(0.35), radius: 14, y: 6)
+					.shadow(color: Color.black.opacity(0.18), radius: 14, y: 6)
 				}
 				.disabled(viewModel.isUpdatingStore && !viewModel.storeUpdateReadyToPrompt)
 				.padding(.horizontal, 28)
-				.padding(.top, 6)
+				.padding(.top, 4)
 
-				if viewModel.isUpdatingStore {
-					VStack(spacing: 12) {
-						HStack(spacing: 10) {
-							ZStack {
-								Circle()
-									.stroke(Color.white.opacity(0.15), lineWidth: 3)
-								Circle()
-									.trim(from: 0, to: max(0.06, viewModel.storeUpdateProgress))
-									.stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-									.rotationEffect(.degrees(-90))
-									.animation(.easeOut(duration: 0.25), value: viewModel.storeUpdateProgress)
-							}
-							.frame(width: 24, height: 24)
+				Spacer(minLength: 10)
 
-							Text(viewModel.storeUpdateStageText)
-								.font(.subheadline.weight(.medium))
-								.foregroundStyle(.white.opacity(0.9))
-
-							Spacer()
-
-							Text("\(percentInt)%")
-								.font(.system(.subheadline, design: .monospaced).bold())
-								.foregroundStyle(Color.accentColor)
-						}
-
-						GeometryReader { geo in
-							ZStack(alignment: .leading) {
-								Capsule()
-									.fill(Color.white.opacity(0.14))
-									.frame(height: 8)
-
-								Capsule()
-									.fill(
-										LinearGradient(
-											colors: [Color.accentColor, Color(red: 0.12, green: 0.78, blue: 0.96)],
-											startPoint: .leading,
-											endPoint: .trailing
-										)
-									)
-									.frame(width: max(12, geo.size.width * viewModel.storeUpdateProgress), height: 8)
-									.animation(.easeOut(duration: 0.25), value: viewModel.storeUpdateProgress)
-							}
-						}
-						.frame(height: 8)
-					}
-					.padding(16)
-					.background(Color(white: 0.11))
-					.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-					.overlay(
-						RoundedRectangle(cornerRadius: 16, style: .continuous)
-							.stroke(Color.white.opacity(0.08), lineWidth: 0.8)
-					)
-					.padding(.horizontal, 28)
-					.transition(.move(edge: .bottom).combined(with: .opacity))
-				}
-
-				Spacer()
-
+				// يظهر زر "لاحقاً" فقط إذا كان التحديث اختيارياً (mandatory == false)
 				if updateInfo.forceUpdate == false && !viewModel.isUpdatingStore {
 					Button {
 						viewModel.availableStoreUpdate = nil
 					} label: {
-						Text("تحديث لاحقاً")
-							.font(.subheadline)
-							.foregroundStyle(.gray)
+						Text("لاحقاً")
+							.font(.subheadline.bold())
+							.foregroundStyle(.white.opacity(0.9))
+							.padding(.horizontal, 24)
 							.padding(.vertical, 8)
+							.background(Color.white.opacity(0.16))
+							.clipShape(Capsule())
 					}
 				}
 			}
-			.padding(.bottom, 24)
+			.padding(.bottom, 26)
 		}
 		.environment(\.layoutDirection, .rightToLeft)
 	}
@@ -2066,8 +2145,8 @@ class RoomStoreViewModel: ObservableObject {
 				if res.hasUpdate && !res.installUrl.isEmpty {
 					let mapped = RoomStoreUpdateInfo(
 						version: res.version,
-						title: "🚀 تحديث جديد متوفر (v\(res.version))",
-						message: res.notes.isEmpty ? "يتوفر إصدار جديد من التطبيق بمميزات أفضل وحماية أقوى." : res.notes,
+						title: "تحديث جديد متاح",
+						message: res.notes.isEmpty ? "تحديث جديد للمتجر بمميزات أفضل وحماية أقوى وسرعة في التثبيت" : res.notes,
 						downloadURL: res.installUrl,
 						forceUpdate: res.mandatory
 					)
@@ -2075,11 +2154,11 @@ class RoomStoreViewModel: ObservableObject {
 					let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
 					appendNotificationToFeed(
 						id: "store_update_\(res.version)",
-						title: mapped.title ?? "تحديث جديد لمتجر Room (\(res.version)) 🚀",
+						title: "تحديث جديد لمتجر Room (\(res.version)) 🚀",
 						body: mapped.message ?? "يتوفر إصدار جديد من متجر Room.",
 						category: "update",
 						alsoSendSystemBanner: notifEnabled,
-						bannerDelaySeconds: 4.0
+						bannerDelaySeconds: 3.0
 					)
 					return
 				}
@@ -2137,13 +2216,13 @@ class RoomStoreViewModel: ObservableObject {
 		isUpdatingStore = true
 		storeUpdateReadyToPrompt = false
 		storeUpdateProgress = 0.02
-		storeUpdateStageText = "جارِ تحميل التحديث..."
+		storeUpdateStageText = "جاري التحديث..."
 
 		let downloader = RoomIPADownloader(
 			onProgress: { [weak self] ratio in
 				guard let self else { return }
 				self.storeUpdateProgress = max(0.02, ratio * 0.55)
-				self.storeUpdateStageText = "جارِ تحميل التحديث..."
+				self.storeUpdateStageText = "جاري التحديث..."
 			},
 			onCompletion: { [weak self] result in
 				guard let self else { return }
@@ -2173,7 +2252,7 @@ class RoomStoreViewModel: ObservableObject {
 		certificate: CertificatePair?,
 		context: NSManagedObjectContext
 	) {
-		storeUpdateStageText = "جارِ تجهيز وتوقيع التحديث..."
+		storeUpdateStageText = "جاري توقيع المتجر..."
 		storeUpdateProgress = 0.58
 
 		storeUpdateTimer?.invalidate()
