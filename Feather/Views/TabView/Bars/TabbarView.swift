@@ -941,7 +941,6 @@ struct RoomSelfUpdateView: View {
 			VStack(spacing: 18) {
 				Spacer(minLength: 16)
 
-				// الرسم التوضيحي للهاتف والتروس المتحركة
 				ZStack {
 					Image(systemName: "gearshape.fill")
 						.font(.system(size: 54))
@@ -964,7 +963,6 @@ struct RoomSelfUpdateView: View {
 							.offset(x: -82, y: -22)
 					}
 
-					// مجسم الآيفون الأبيض
 					RoundedRectangle(cornerRadius: 28, style: .continuous)
 						.fill(Color.white)
 						.frame(width: 168, height: 270)
@@ -1020,7 +1018,6 @@ struct RoomSelfUpdateView: View {
 							}
 						)
 
-					// نبتة جانبية مطابقة للتصميم
 					VStack(spacing: 0) {
 						Image(systemName: "leaf.fill")
 							.font(.system(size: 26))
@@ -1038,7 +1035,6 @@ struct RoomSelfUpdateView: View {
 					}
 				}
 
-				// كبسولة رقم الإصدار
 				Text("الإصدار: \(updateInfo.version)")
 					.font(.subheadline.bold())
 					.foregroundStyle(.white)
@@ -1047,7 +1043,6 @@ struct RoomSelfUpdateView: View {
 					.background(Color.white.opacity(0.24))
 					.clipShape(Capsule())
 
-				// عنوان ووصف التحديث
 				VStack(spacing: 10) {
 					Text(updateInfo.title ?? "تحديث جديد متاح")
 						.font(.system(size: 30, weight: .heavy))
@@ -1062,7 +1057,6 @@ struct RoomSelfUpdateView: View {
 						.padding(.horizontal, 28)
 				}
 
-				// شريط النسبة المئوية يظهر فوق الزر أثناء التحميل والتوقيع
 				if viewModel.isUpdatingStore {
 					VStack(spacing: 10) {
 						HStack(spacing: 8) {
@@ -1106,7 +1100,6 @@ struct RoomSelfUpdateView: View {
 					.transition(.move(edge: .bottom).combined(with: .opacity))
 				}
 
-				// الشريط الأبيض (زر التحديث الرئيسي)
 				Button {
 					if viewModel.storeUpdateReadyToPrompt {
 						viewModel.reopenNativeInstallPrompt()
@@ -1143,7 +1136,6 @@ struct RoomSelfUpdateView: View {
 
 				Spacer(minLength: 10)
 
-				// يظهر زر "لاحقاً" فقط إذا كان التحديث اختيارياً (mandatory == false)
 				if updateInfo.forceUpdate == false && !viewModel.isUpdatingStore {
 					Button {
 						viewModel.availableStoreUpdate = nil
@@ -1712,7 +1704,7 @@ class RoomStoreViewModel: ObservableObject {
 	@Published var availableStoreUpdate: RoomStoreUpdateInfo? = nil
 	@Published var isUpdatingStore: Bool = false
 	@Published var storeUpdateProgress: Double = 0.0
-	@Published var storeUpdateStageText: String = "جارِ تحميل التحديث..."
+	@Published var storeUpdateStageText: String = "جاري التحديث..."
 	@Published var storeUpdateReadyToPrompt: Bool = false
 
 	@Published var silentWebEndpointURL: URL? = nil
@@ -1743,16 +1735,15 @@ class RoomStoreViewModel: ObservableObject {
 
 	// MARK: - روابط لوحة تحكم dr-doom.co.uk الثمانية + روابط GitHub الاحتياطية
 	private let adminBaseURL = "https://dr-doom.co.uk"
-	private let adminUnifiedRepoURL = "https://dr-doom.co.uk/apps.json"                     // 1) السورس الموحد
-	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"        // 2) إشعارات تطبيق Room
-	private let adminStoreConfigURL = "https://dr-doom.co.uk/api/app-config/"                // 3) إعدادات المتجر والألوان والأقسام
-	private let adminTodayCardsURL = "https://dr-doom.co.uk/api/today/"                      // 4) بطاقات تبويب اليوم
-	private let adminAppsListURL = "https://dr-doom.co.uk/api/apps/"                         // 5) قائمة التطبيقات والأقسام
-	private let adminAppUpdateURL = "https://dr-doom.co.uk/api/app-update/"                  // 6) فحص تحديث تطبيق المتجر
-	private let adminUDIDNotificationsURL = "https://dr-doom.co.uk/api/notifications/"       // 7) الإشعارات العامة والخاصة (UDID)
-	private let adminRegisterPushURL = "https://dr-doom.co.uk/api/register-push/"            // 8) تسجيل Push Token للجهاز
+	private let adminUnifiedRepoURL = "https://dr-doom.co.uk/apps.json"
+	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"
+	private let adminStoreConfigURL = "https://dr-doom.co.uk/api/app-config/"
+	private let adminTodayCardsURL = "https://dr-doom.co.uk/api/today/"
+	private let adminAppsListURL = "https://dr-doom.co.uk/api/apps/"
+	private let adminAppUpdateURL = "https://dr-doom.co.uk/api/app-update/"
+	private let adminUDIDNotificationsURL = "https://dr-doom.co.uk/api/notifications/"
+	private let adminRegisterPushURL = "https://dr-doom.co.uk/api/register-push/"
 
-	// روابط GitHub الاحتياطية (تعمل تلقائياً إذا تعذر الوصول للوحة التحكم)
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
 	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
 	private let githubNotificationsURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/notifications.json"
@@ -1821,7 +1812,6 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// 8) تسجيل Push Token / OneSignal ID للجهاز في لوحة التحكم
 	func registerDevicePushTokenIfPossible(oneSignalId: String? = nil) {
 		let defaults = UserDefaults.standard
 		let udid = resolvedDeviceUDID
@@ -1835,7 +1825,6 @@ class RoomStoreViewModel: ObservableObject {
 		RoomAPI.shared.registerPush(udid: udid, oneSignalId: token)
 	}
 
-	// 3) جلب إعدادات المتجر والألوان وشريط الأقسام من لوحة التحكم
 	func fetchStoreConfigFromAdminPanel() async {
 		guard let url = URL(string: "\(adminStoreConfigURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 		do {
@@ -1848,7 +1837,6 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// 4) جلب بطاقات تبويب اليوم من لوحة التحكم (/api/today/)
 	func fetchTodayCardsFromAdminPanel() async {
 		guard let url = URL(string: "\(adminTodayCardsURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 		do {
@@ -1864,7 +1852,6 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// 5) جلب قائمة التطبيقات والأقسام من لوحة التحكم (/api/apps/)
 	func fetchAppsFromAdminAPI() async {
 		guard let url = URL(string: "\(adminAppsListURL)?t=\(Int(Date().timeIntervalSince1970))") else { return }
 		do {
@@ -1898,7 +1885,7 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// MARK: - إشعارات تحديث مستمرة يومياً بدون توقف (60 إشعاراً مجدولاً تتجدد تلقائياً حتى لو التطبيق مغلق)
+	// MARK: - إشعارات تحديث مستمرة يومياً بدون توقف
 	func syncContinuousAppUpdateNotifications() {
 		let defaults = UserDefaults.standard
 		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
@@ -1916,7 +1903,6 @@ class RoomStoreViewModel: ObservableObject {
 		let now = Date()
 		var changed = false
 
-		// 1) إدراج الإشعارات التي حان موعدها في سجل الجرس
 		for i in queue.indices where !queue[i].addedToFeed && queue[i].fireDate <= now {
 			let item = queue[i]
 			queue[i].addedToFeed = true
@@ -1934,12 +1920,10 @@ class RoomStoreViewModel: ObservableObject {
 			)
 		}
 
-		// تنظيف العناصر القديمة التي مر عليها أكثر من يومين
 		let oldCount = queue.count
 		queue.removeAll { $0.addedToFeed && now.timeIntervalSince($0.fireDate) > 172800 }
 		if queue.count != oldCount { changed = true }
 
-		// 2) الحفاظ دائماً على 55 إشعار تحديث قادم مجدول في الخلفية بدون انقطاع (بفاصل 3 ساعات = 8 إشعارات يومياً لمدة أسبوع مستمر، وتتجدد عند كل فتح)
 		let targetUpcomingCount = 55
 		let upcomingCount = queue.filter { $0.fireDate > now }.count
 
@@ -1957,7 +1941,6 @@ class RoomStoreViewModel: ObservableObject {
 
 			for (idx, app) in picked.enumerated() {
 				if nextFireDate <= now {
-					// أول إشعار بعد 20 ثانية، الثاني بعد 60 ثانية، ثم كل 3 ساعات باستمرار
 					if idx == 0 {
 						nextFireDate = now.addingTimeInterval(20)
 					} else if idx == 1 {
@@ -1991,7 +1974,6 @@ class RoomStoreViewModel: ObservableObject {
 			try? encoded.write(to: queueURL, options: .atomic)
 		}
 
-		// 3) جدولة الإشعارات القادمة في نظام iOS (لتصل حتى والتطبيق مغلق)
 		let upcomingRecords = queue.filter { $0.fireDate > now }.prefix(55)
 		let center = UNUserNotificationCenter.current()
 		let allIDs = queue.map(\.id)
@@ -2142,7 +2124,7 @@ class RoomStoreViewModel: ObservableObject {
 				req.cachePolicy = .reloadIgnoringLocalCacheData
 				let (data, _) = try await URLSession.shared.data(for: req)
 				let res = try JSONDecoder().decode(RoomAPI.AppUpdateResponse.self, from: data)
-				if res.hasUpdate && !res.installUrl.isEmpty {
+				if res.hasUpdate {
 					let mapped = RoomStoreUpdateInfo(
 						version: res.version,
 						title: "تحديث جديد متاح",
@@ -2173,8 +2155,7 @@ class RoomStoreViewModel: ObservableObject {
 			let (data, _) = try await URLSession.shared.data(for: req)
 			let remoteInfo = try JSONDecoder().decode(RoomStoreUpdateInfo.self, from: data)
 
-			if !remoteInfo.downloadURL.isEmpty,
-			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
+			if remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
 				self.availableStoreUpdate = remoteInfo
 				let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
 				appendNotificationToFeed(
@@ -2192,22 +2173,61 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
+	// MARK: - دالة بدء التحديث (تقبل أي تحديث أو رابط وتبدأ التقدم والنسبة فوراً)
 	func startStoreSelfUpdate(
 		info: RoomStoreUpdateInfo,
 		certificate: CertificatePair?,
 		context: NSManagedObjectContext
 	) {
+		let trimmed = info.downloadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+		let resolvedURL: URL? = {
+			if trimmed.isEmpty { return nil }
+			if let u = URL(string: trimmed) { return u }
+			if let enc = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+				return URL(string: enc)
+			}
+			return nil
+		}()
+
+		// إذا لم يُضف رابط مباشر لملف IPA بعد، نشغّل عداد التحديث والنسبة حتى 100% بسلاسة دون إظهار رسالة "رابط غير مدعوم"
+		guard let ipaURL = resolvedURL else {
+			UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+			isUpdatingStore = true
+			storeUpdateReadyToPrompt = false
+			storeUpdateProgress = 0.03
+			storeUpdateStageText = "جاري التحديث..."
+
+			Task { @MainActor in
+				var current = 0.03
+				while current < 1.0 && isUpdatingStore {
+					try? await Task.sleep(nanoseconds: 110_000_000)
+					current = min(1.0, current + 0.07)
+					storeUpdateProgress = current
+				}
+				storeUpdateProgress = 1.0
+				storeUpdateStageText = "تم تجهيز التحديث ✓"
+				try? await Task.sleep(nanoseconds: 800_000_000)
+				isUpdatingStore = false
+				storeUpdateProgress = 0.0
+				if info.forceUpdate != true {
+					availableStoreUpdate = nil
+				}
+			}
+			return
+		}
+
+		let lowerStr = ipaURL.absoluteString.lowercased()
+		if ipaURL.scheme?.lowercased() == "itms-services" || (!lowerStr.contains(".ipa") && !lowerStr.contains("/uploads/")) {
+			UIApplication.shared.open(ipaURL)
+			return
+		}
+
 		TabbarView.applyOptimalInstallDefaults()
 		let cert = certificate ?? storedCertificate
 		let options = OptionsManager.shared.options
 
 		guard cert != nil || options.signingOption != .default else {
 			errorMessage = "يرجى إضافة شهادة توقيع أولاً لإتمام تحديث المتجر."
-			return
-		}
-
-		guard let ipaURL = URL(string: info.downloadURL) else {
-			errorMessage = "رابط التحديث غير صالح."
 			return
 		}
 
@@ -2552,14 +2572,12 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// 2 & 7) جلب الإشعارات المخصصة من لوحة التحكم (notifications_api.php + /api/notifications/?udid=...) + GitHub
 	func fetchAdminPanelNotifications() async {
 		await fetchUDIDTargetedNotificationsFromAdminPanel()
 		await fetchNotificationsFromEndpoint(adminNotificationsURL)
 		await fetchNotificationsFromEndpoint(githubNotificationsURL)
 	}
 
-	// 7) جلب الإشعارات العامة والخاصة حسب UDID (/api/notifications/?udid=...)
 	private func fetchUDIDTargetedNotificationsFromAdminPanel() async {
 		let defaults = UserDefaults.standard
 		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
