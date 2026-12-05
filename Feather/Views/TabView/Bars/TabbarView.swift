@@ -225,23 +225,23 @@ struct TabbarView: View {
 				.transition(.move(edge: .bottom).combined(with: .opacity))
 			}
 
-			if let storeUpdate = roomStoreVM.availableStoreUpdate, hasCompletedOnboarding {
-				RoomSelfUpdateView(
-					updateInfo: storeUpdate,
-					viewModel: roomStoreVM,
-					certificate: activeCertificate,
-					context: viewContext
-				)
-				.transition(.opacity)
-				.zIndex(998)
-			}
-
 			if !hasCompletedOnboarding {
 				RoomWelcomeOnboardingView(viewModel: roomStoreVM) {
 					withAnimation(.easeInOut(duration: 0.35)) {
 						hasCompletedOnboarding = true
 					}
 				}
+				.transition(.opacity)
+				.zIndex(998)
+			}
+
+			if let storeUpdate = roomStoreVM.availableStoreUpdate {
+				RoomSelfUpdateView(
+					updateInfo: storeUpdate,
+					viewModel: roomStoreVM,
+					certificate: activeCertificate,
+					context: viewContext
+				)
 				.transition(.opacity)
 				.zIndex(999)
 			}
@@ -253,12 +253,12 @@ struct TabbarView: View {
 			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
 			roomStoreVM.requestNotificationPermissionIfNeeded()
-			await roomStoreVM.refreshAllFromGitHub(includeSelfUpdate: hasCompletedOnboarding)
+			await roomStoreVM.refreshAllFromGitHub(includeSelfUpdate: true)
 		}
 		.onChange(of: scenePhase) { newPhase in
 			if newPhase == .active {
 				Task {
-					await roomStoreVM.refreshAllFromGitHub(includeSelfUpdate: hasCompletedOnboarding)
+					await roomStoreVM.refreshAllFromGitHub(includeSelfUpdate: true)
 				}
 			}
 		}
@@ -780,7 +780,7 @@ struct RoomWelcomeOnboardingView: View {
 		.task {
 			viewModel.requestNotificationPermissionIfNeeded()
 			if viewModel.allApps.count <= 1 {
-				await viewModel.refreshAllFromGitHub(includeSelfUpdate: false)
+				await viewModel.refreshAllFromGitHub(includeSelfUpdate: true)
 			}
 		}
 	}
@@ -1136,7 +1136,7 @@ struct RoomSelfUpdateView: View {
 
 				Spacer(minLength: 10)
 
-				if updateInfo.forceUpdate == false && !viewModel.isUpdatingStore {
+				if updateInfo.forceUpdate != true && !viewModel.isUpdatingStore {
 					Button {
 						viewModel.availableStoreUpdate = nil
 					} label: {
@@ -2115,32 +2115,64 @@ class RoomStoreViewModel: ObservableObject {
 
 	// 6) فحص تحديث تطبيق المتجر من لوحة التحكم (/api/app-update/?version=...) مع احتياطي GitHub
 	func checkForStoreSelfUpdate() async {
+		struct FlexibleUpdatePayload: Decodable {
+			let hasUpdate: Bool?
+			let version: String?
+			let mandatory: Bool?
+			let forceUpdate: Bool?
+			let notes: String?
+			let message: String?
+			let title: String?
+			let installUrl: String?
+			let downloadURL: String?
+			let url: String?
+
+			var resolvedVersion: String {
+				(version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+			}
+			var resolvedMandatory: Bool {
+				mandatory ?? forceUpdate ?? false
+			}
+			var resolvedNotes: String {
+				let n = (notes ?? message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+				return n.isEmpty ? "تحديث جديد للمتجر بمميزات أفضل وحماية أقوى وسرعة في التثبيت" : n
+			}
+			var resolvedURL: String {
+				(installUrl ?? downloadURL ?? url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+			}
+		}
+
 		let installedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
 		let encodedVersion = installedVersion.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? installedVersion
+		let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
 
 		if let adminURL = URL(string: "\(adminAppUpdateURL)?version=\(encodedVersion)&t=\(Int(Date().timeIntervalSince1970))") {
 			do {
 				var req = URLRequest(url: adminURL)
 				req.cachePolicy = .reloadIgnoringLocalCacheData
+				req.timeoutInterval = 12
 				let (data, _) = try await URLSession.shared.data(for: req)
-				let res = try JSONDecoder().decode(RoomAPI.AppUpdateResponse.self, from: data)
-				if res.hasUpdate {
+				let res = try JSONDecoder().decode(FlexibleUpdatePayload.self, from: data)
+
+				let ver = res.resolvedVersion.isEmpty ? "جديد" : res.resolvedVersion
+				let isNewer = !res.resolvedVersion.isEmpty && res.resolvedVersion.compare(installedVersion, options: .numeric) == .orderedDescending
+
+				if (res.hasUpdate == true) || isNewer {
 					let mapped = RoomStoreUpdateInfo(
-						version: res.version,
-						title: "تحديث جديد متاح",
-						message: res.notes.isEmpty ? "تحديث جديد للمتجر بمميزات أفضل وحماية أقوى وسرعة في التثبيت" : res.notes,
-						downloadURL: res.installUrl,
-						forceUpdate: res.mandatory
+						version: ver,
+						title: res.title ?? "تحديث جديد متاح",
+						message: res.resolvedNotes,
+						downloadURL: res.resolvedURL,
+						forceUpdate: res.resolvedMandatory
 					)
 					self.availableStoreUpdate = mapped
-					let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
 					appendNotificationToFeed(
-						id: "store_update_\(res.version)",
-						title: "تحديث جديد لمتجر Room (\(res.version)) 🚀",
+						id: "store_update_\(ver)",
+						title: "تحديث جديد لمتجر Room (\(ver)) 🚀",
 						body: mapped.message ?? "يتوفر إصدار جديد من متجر Room.",
 						category: "update",
 						alsoSendSystemBanner: notifEnabled,
-						bannerDelaySeconds: 3.0
+						bannerDelaySeconds: 2.0
 					)
 					return
 				}
@@ -2155,16 +2187,16 @@ class RoomStoreViewModel: ObservableObject {
 			let (data, _) = try await URLSession.shared.data(for: req)
 			let remoteInfo = try JSONDecoder().decode(RoomStoreUpdateInfo.self, from: data)
 
-			if remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
+			if !remoteInfo.version.isEmpty,
+			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
 				self.availableStoreUpdate = remoteInfo
-				let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
 				appendNotificationToFeed(
 					id: "store_update_\(remoteInfo.version)",
 					title: remoteInfo.title ?? "تحديث جديد لمتجر Room (\(remoteInfo.version)) 🚀",
 					body: remoteInfo.message ?? "يتوفر إصدار جديد من متجر Room بمميزات وحماية أقوى.",
 					category: "update",
 					alsoSendSystemBanner: notifEnabled,
-					bannerDelaySeconds: 4.0
+					bannerDelaySeconds: 3.0
 				)
 			} else if !isUpdatingStore {
 				self.availableStoreUpdate = nil
@@ -2189,7 +2221,6 @@ class RoomStoreViewModel: ObservableObject {
 			return nil
 		}()
 
-		// إذا لم يُضف رابط مباشر لملف IPA بعد، نشغّل عداد التحديث والنسبة حتى 100% بسلاسة دون إظهار رسالة "رابط غير مدعوم"
 		guard let ipaURL = resolvedURL else {
 			UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 			isUpdatingStore = true
