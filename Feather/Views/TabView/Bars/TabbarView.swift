@@ -221,11 +221,11 @@ struct TabbarView: View {
 					}
 				)
 				.padding(.horizontal, 14)
-				.padding(.bottom, 64)
+				.padding(.bottom, 74)
 				.transition(.move(edge: .bottom).combined(with: .opacity))
 			}
 
-			if !hasCompletedOnboarding {
+			if !hasCompletedOnboarding && roomStoreVM.availableStoreUpdate == nil {
 				RoomWelcomeOnboardingView(viewModel: roomStoreVM) {
 					withAnimation(.easeInOut(duration: 0.35)) {
 						hasCompletedOnboarding = true
@@ -258,6 +258,7 @@ struct TabbarView: View {
 		.onChange(of: scenePhase) { newPhase in
 			if newPhase == .active {
 				Task {
+					roomStoreVM.rotateAppsAndGamesOrder(stepCount: 5)
 					await roomStoreVM.refreshAllFromGitHub(includeSelfUpdate: true)
 				}
 			}
@@ -1441,9 +1442,10 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 			formatter.countStyle = .file
 			self.size = formatter.string(fromByteCount: Int64(dblSize))
 		} else if let strSize = try? c.decode(String.self, forKey: .size) {
-			self.size = strSize
+			let cleaned = strSize.trimmingCharacters(in: .whitespacesAndNewlines)
+			self.size = cleaned.isEmpty ? "120 MB" : cleaned
 		} else {
-			self.size = "غير محدد"
+			self.size = "120 MB"
 		}
 
 		let appType: Int
@@ -1627,8 +1629,8 @@ final class RoomIPADownloader: NSObject, URLSessionDownloadDelegate {
 		super.init()
 		let config = URLSessionConfiguration.default
 		config.waitsForConnectivity = true
-		config.timeoutIntervalForRequest = 60
-		config.timeoutIntervalForResource = 600
+		config.timeoutIntervalForRequest = 120
+		config.timeoutIntervalForResource = 1800
 		self.session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
 	}
 
@@ -1717,11 +1719,13 @@ class RoomStoreViewModel: ObservableObject {
 	private var storeUpdateDownloader: RoomIPADownloader? = nil
 	private var progressTimer: Timer? = nil
 	private var storeUpdateTimer: Timer? = nil
+	private var rotationTimer: Timer? = nil
 	private var installMonitorTask: Task<Void, Never>? = nil
 	private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 	private var didAskNotifPermission = false
 	private var isFetchingApps = false
 	private var hasCustomTodayCardsFromPanel = false
+	private var panelPinnedIDs: Set<String> = []
 
 	private var activeStatusVM: InstallerStatusViewModel? = nil
 	private var activeServerInstaller: ServerInstaller? = nil
@@ -1771,6 +1775,47 @@ class RoomStoreViewModel: ObservableObject {
 		}
 		UserDefaults.standard.removeObject(forKey: "Room.knownAppVersions")
 		loadNotificationFeed()
+		startPeriodicRotationTimer()
+	}
+
+	private func startPeriodicRotationTimer() {
+		rotationTimer?.invalidate()
+		rotationTimer = Timer.scheduledTimer(withTimeInterval: 35.0, repeats: true) { [weak self] _ in
+			Task { @MainActor in
+				self?.rotateAppsAndGamesOrder(stepCount: 3)
+			}
+		}
+	}
+
+	private func rotateSingleList(_ list: inout [RoomStoreApp], stepCount: Int) {
+		let pinned = list.filter { panelPinnedIDs.contains($0.id) }
+		var rest = list.filter { !panelPinnedIDs.contains($0.id) }
+		guard rest.count > 1 else {
+			list = pinned + rest
+			return
+		}
+		let moves = min(max(1, stepCount), rest.count - 1)
+		for _ in 0..<moves {
+			let lastItem = rest.removeLast()
+			rest.insert(lastItem, at: 0)
+		}
+		list = pinned + rest
+	}
+
+	func rotateAppsAndGamesOrder(stepCount: Int = 3) {
+		rotateSingleList(&appsList, stepCount: stepCount)
+		rotateSingleList(&gamesList, stepCount: stepCount)
+		for (key, var bucket) in appsBySubCategory {
+			rotateSingleList(&bucket, stepCount: stepCount)
+			appsBySubCategory[key] = bucket
+		}
+		if !hasCustomTodayCardsFromPanel && todayFeatured.count > 1 {
+			let moves = min(max(1, stepCount), todayFeatured.count - 1)
+			for _ in 0..<moves {
+				let lastItem = todayFeatured.removeLast()
+				todayFeatured.insert(lastItem, at: 0)
+			}
+		}
 	}
 
 	func apps(forSubCategory filter: String) -> [RoomStoreApp] {
@@ -1861,31 +1906,35 @@ class RoomStoreViewModel: ObservableObject {
 			let decoded = try JSONDecoder().decode(RoomFlexibleAppsEnvelope.self, from: data)
 			guard !decoded.apps.isEmpty else { return }
 
-			var existingIDs = Set(self.allApps.map(\.id))
-			var mergedAll = self.allApps
-			var mergedApps = self.appsList
-			var mergedGames = self.gamesList
-			var mergedSub = self.appsBySubCategory
+			panelPinnedIDs = Set(decoded.apps.map(\.id))
 
-			for item in decoded.apps where existingIDs.insert(item.id).inserted {
-				mergedAll.insert(item, at: 0)
+			var pinnedApps: [RoomStoreApp] = []
+			var pinnedGames: [RoomStoreApp] = []
+			var pinnedSub: [String: [RoomStoreApp]] = [:]
+
+			for item in decoded.apps {
 				if item.category == "games" {
-					mergedGames.insert(item, at: 0)
+					pinnedGames.append(item)
 				} else {
-					mergedApps.insert(item, at: 0)
-					mergedSub[item.subCategory, default: []].insert(item, at: 0)
+					pinnedApps.append(item)
+					pinnedSub[item.subCategory, default: []].append(item)
 				}
 			}
 
-			self.allApps = mergedAll
-			self.appsList = mergedApps
-			self.gamesList = mergedGames
-			self.appsBySubCategory = mergedSub
+			let pinnedIDSet = Set(decoded.apps.map(\.id))
+			self.allApps = decoded.apps + self.allApps.filter { !pinnedIDSet.contains($0.id) }
+			self.appsList = pinnedApps + self.appsList.filter { !pinnedIDSet.contains($0.id) }
+			self.gamesList = pinnedGames + self.gamesList.filter { !pinnedIDSet.contains($0.id) }
+
+			for (subKey, subItems) in pinnedSub {
+				let existing = self.appsBySubCategory[subKey] ?? []
+				self.appsBySubCategory[subKey] = subItems + existing.filter { !pinnedIDSet.contains($0.id) }
+			}
 		} catch {
 		}
 	}
 
-	// MARK: - إشعارات تحديث مستمرة يومياً بدون توقف
+	// MARK: - إشعارات كل 5 دقائق (300 ثانية) من التطبيق
 	func syncContinuousAppUpdateNotifications() {
 		let defaults = UserDefaults.standard
 		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
@@ -1924,8 +1973,9 @@ class RoomStoreViewModel: ObservableObject {
 		queue.removeAll { $0.addedToFeed && now.timeIntervalSince($0.fireDate) > 172800 }
 		if queue.count != oldCount { changed = true }
 
-		let targetUpcomingCount = 55
+		let targetUpcomingCount = 24
 		let upcomingCount = queue.filter { $0.fireDate > now }.count
+		let intervalStep: TimeInterval = 300.0
 
 		if upcomingCount < targetUpcomingCount {
 			let needed = targetUpcomingCount - upcomingCount
@@ -1941,15 +1991,9 @@ class RoomStoreViewModel: ObservableObject {
 
 			for (idx, app) in picked.enumerated() {
 				if nextFireDate <= now {
-					if idx == 0 {
-						nextFireDate = now.addingTimeInterval(20)
-					} else if idx == 1 {
-						nextFireDate = now.addingTimeInterval(60)
-					} else {
-						nextFireDate = now.addingTimeInterval(TimeInterval(idx - 1) * 10800.0)
-					}
+					nextFireDate = now.addingTimeInterval(TimeInterval(idx + 1) * intervalStep)
 				} else {
-					nextFireDate = nextFireDate.addingTimeInterval(10800.0)
+					nextFireDate = nextFireDate.addingTimeInterval(intervalStep)
 				}
 
 				let tpl = templates[(idx + Int(nextFireDate.timeIntervalSince1970)) % templates.count]
@@ -1957,7 +2001,7 @@ class RoomStoreViewModel: ObservableObject {
 
 				queue.append(
 					RoomScheduledNotifRecord(
-						id: "Room.cont.\(Int(nextFireDate.timeIntervalSince1970))_\(app.safeBundleId)",
+						id: "Room.5m.\(Int(nextFireDate.timeIntervalSince1970))_\(idx)_\(app.safeBundleId)",
 						title: msg.0,
 						body: msg.1,
 						iconURL: app.iconURL,
@@ -1974,13 +2018,13 @@ class RoomStoreViewModel: ObservableObject {
 			try? encoded.write(to: queueURL, options: .atomic)
 		}
 
-		let upcomingRecords = queue.filter { $0.fireDate > now }.prefix(55)
+		let upcomingRecords = queue.filter { $0.fireDate > now }.prefix(24)
 		let center = UNUserNotificationCenter.current()
 		let allIDs = queue.map(\.id)
 		center.removePendingNotificationRequests(withIdentifiers: allIDs)
 
 		for rec in upcomingRecords {
-			let interval = max(5.0, rec.fireDate.timeIntervalSince(now))
+			let interval = max(300.0, rec.fireDate.timeIntervalSince(now))
 			let content = UNMutableNotificationContent()
 			content.title = rec.title
 			content.body = rec.body
@@ -2001,7 +2045,7 @@ class RoomStoreViewModel: ObservableObject {
 			let welcome = RoomStoredNotification(
 				id: "welcome_room_store_init",
 				title: "أهلاً بك في متجر Room 👋",
-				body: "ستصلك إشعارات تحديثات التطبيقات والألعاب باستمرار يومياً.",
+				body: "ستصلك إشعارات تحديثات التطبيقات والألعاب باستمرار.",
 				category: "news",
 				date: Date(),
 				isRead: false,
@@ -2205,7 +2249,6 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// MARK: - دالة بدء التحديث (تقبل أي تحديث أو رابط وتبدأ التقدم والنسبة فوراً)
 	func startStoreSelfUpdate(
 		info: RoomStoreUpdateInfo,
 		certificate: CertificatePair?,
@@ -2225,19 +2268,19 @@ class RoomStoreViewModel: ObservableObject {
 			UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 			isUpdatingStore = true
 			storeUpdateReadyToPrompt = false
-			storeUpdateProgress = 0.03
+			storeUpdateProgress = 0.01
 			storeUpdateStageText = "جاري التحديث..."
 
 			Task { @MainActor in
-				var current = 0.03
+				var current = 0.01
 				while current < 1.0 && isUpdatingStore {
-					try? await Task.sleep(nanoseconds: 110_000_000)
-					current = min(1.0, current + 0.07)
+					try? await Task.sleep(nanoseconds: 90_000_000)
+					current = min(1.0, current + 0.08)
 					storeUpdateProgress = current
 				}
 				storeUpdateProgress = 1.0
 				storeUpdateStageText = "تم تجهيز التحديث ✓"
-				try? await Task.sleep(nanoseconds: 800_000_000)
+				try? await Task.sleep(nanoseconds: 700_000_000)
 				isUpdatingStore = false
 				storeUpdateProgress = 0.0
 				if info.forceUpdate != true {
@@ -2266,13 +2309,13 @@ class RoomStoreViewModel: ObservableObject {
 		startBackgroundKeepAlive()
 		isUpdatingStore = true
 		storeUpdateReadyToPrompt = false
-		storeUpdateProgress = 0.02
+		storeUpdateProgress = 0.01
 		storeUpdateStageText = "جاري التحديث..."
 
 		let downloader = RoomIPADownloader(
 			onProgress: { [weak self] ratio in
 				guard let self else { return }
-				self.storeUpdateProgress = max(0.02, ratio * 0.55)
+				self.storeUpdateProgress = max(0.01, ratio * 0.55)
 				self.storeUpdateStageText = "جاري التحديث..."
 			},
 			onCompletion: { [weak self] result in
@@ -2304,14 +2347,14 @@ class RoomStoreViewModel: ObservableObject {
 		context: NSManagedObjectContext
 	) {
 		storeUpdateStageText = "جاري توقيع المتجر..."
-		storeUpdateProgress = 0.58
+		storeUpdateProgress = max(storeUpdateProgress, 0.58)
 
 		storeUpdateTimer?.invalidate()
 		storeUpdateTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
 			Task { @MainActor in
 				guard let self, self.isUpdatingStore, !self.storeUpdateReadyToPrompt else { return }
-				if self.storeUpdateProgress < 0.92 {
-					self.storeUpdateProgress = min(0.92, self.storeUpdateProgress + 0.01)
+				if self.storeUpdateProgress < 0.94 {
+					self.storeUpdateProgress = min(0.94, self.storeUpdateProgress + 0.015)
 				}
 			}
 		}
@@ -2341,14 +2384,19 @@ class RoomStoreViewModel: ObservableObject {
 
 		Task {
 			var targetImported: Imported? = nil
-			for _ in 0..<300 {
+			for _ in 0..<600 {
 				context.refreshAllObjects()
 				let currentImported = (try? context.fetch(impReq)) ?? []
-				if let found = currentImported.first(where: { !existingImportedUUIDs.contains($0.uuid ?? "") }) {
+				if let found = currentImported.first(where: { item in
+					if let u = item.uuid, !u.isEmpty {
+						return !existingImportedUUIDs.contains(u)
+					}
+					return !initialImported.contains(where: { $0.objectID == item.objectID })
+				}) {
 					targetImported = found
 					break
 				}
-				try? await Task.sleep(nanoseconds: 200_000_000)
+				try? await Task.sleep(nanoseconds: 250_000_000)
 			}
 
 			try? FileManager.default.removeItem(at: localIPAURL)
@@ -2385,14 +2433,19 @@ class RoomStoreViewModel: ObservableObject {
 
 					Task {
 						var newestSigned: Signed? = nil
-						for _ in 0..<60 {
+						for _ in 0..<180 {
 							context.refreshAllObjects()
 							let currentSigned = (try? context.fetch(sigReq)) ?? []
-							if let found = currentSigned.first(where: { !existingSignedUUIDs.contains($0.uuid ?? "") }) {
+							if let found = currentSigned.first(where: { item in
+								if let u = item.uuid, !u.isEmpty {
+									return !existingSignedUUIDs.contains(u)
+								}
+								return !initialSigned.contains(where: { $0.objectID == item.objectID })
+							}) {
 								newestSigned = found
 								break
 							}
-							try? await Task.sleep(nanoseconds: 200_000_000)
+							try? await Task.sleep(nanoseconds: 250_000_000)
 						}
 
 						guard let signedApp = newestSigned ?? ((try? context.fetch(sigReq))?.first) else {
@@ -2565,13 +2618,26 @@ class RoomStoreViewModel: ObservableObject {
 				}.value
 
 				if !parsed.allApps.isEmpty {
-					self.allApps = parsed.allApps
-					self.appsList = parsed.appsList
-					self.gamesList = parsed.gamesList
+					let pinnedSet = self.panelPinnedIDs
+					let existingPinnedAll = self.allApps.filter { pinnedSet.contains($0.id) }
+					let existingPinnedApps = self.appsList.filter { pinnedSet.contains($0.id) }
+					let existingPinnedGames = self.gamesList.filter { pinnedSet.contains($0.id) }
+
+					self.allApps = existingPinnedAll + parsed.allApps.filter { !pinnedSet.contains($0.id) }
+					self.appsList = existingPinnedApps + parsed.appsList.filter { !pinnedSet.contains($0.id) }
+					self.gamesList = existingPinnedGames + parsed.gamesList.filter { !pinnedSet.contains($0.id) }
+
 					if !self.hasCustomTodayCardsFromPanel {
 						self.todayFeatured = parsed.todayFeatured
 					}
-					self.appsBySubCategory = parsed.appsBySubCategory
+
+					var mergedSub: [String: [RoomStoreApp]] = [:]
+					for (k, v) in parsed.appsBySubCategory {
+						let pinnedForKey = (self.appsBySubCategory[k] ?? []).filter { pinnedSet.contains($0.id) }
+						mergedSub[k] = pinnedForKey + v.filter { !pinnedSet.contains($0.id) }
+					}
+					self.appsBySubCategory = mergedSub
+					self.rotateAppsAndGamesOrder(stepCount: 4)
 
 					if !parsed.onboardingIconURLs.isEmpty {
 						self.cachedOnboardingIconURLs = parsed.onboardingIconURLs
@@ -2783,9 +2849,9 @@ class RoomStoreViewModel: ObservableObject {
 		#endif
 	}
 
-	private func startSmoothProgress(cap: Double, step: Double = 0.01) {
+	private func startSmoothProgress(cap: Double, step: Double = 0.025) {
 		progressTimer?.invalidate()
-		progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+		progressTimer = Timer.scheduledTimer(withTimeInterval: 0.20, repeats: true) { [weak self] _ in
 			Task { @MainActor in
 				guard let self, self.installStage == .signing else { return }
 				if self.progressValue < cap {
@@ -2852,7 +2918,7 @@ class RoomStoreViewModel: ObservableObject {
 		let downloader = RoomIPADownloader(
 			onProgress: { [weak self] dlRatio in
 				guard let self, self.installStage == .downloading else { return }
-				self.progressValue = dlRatio * 0.55
+				self.progressValue = max(0.0, min(0.55, dlRatio * 0.55))
 			},
 			onCompletion: { [weak self] result in
 				guard let self else { return }
@@ -2885,8 +2951,10 @@ class RoomStoreViewModel: ObservableObject {
 		context: NSManagedObjectContext
 	) {
 		installStage = .signing
-		progressValue = 0.57
-		startSmoothProgress(cap: 0.72, step: 0.01)
+		if progressValue < 0.60 {
+			progressValue = 0.60
+		}
+		startSmoothProgress(cap: 0.96, step: 0.025)
 
 		context.refreshAllObjects()
 		let impReq = Imported.fetchRequest()
@@ -2911,27 +2979,35 @@ class RoomStoreViewModel: ObservableObject {
 
 		Task {
 			var targetImported: Imported? = nil
-			for _ in 0..<300 {
+			for _ in 0..<240 {
 				if self.installStage == .idle { return }
 				context.refreshAllObjects()
 				let currentImported = (try? context.fetch(impReq)) ?? []
-				if let found = currentImported.first(where: { !existingImportedUUIDs.contains($0.uuid ?? "") }) {
+				if let found = currentImported.first(where: { item in
+					if let u = item.uuid, !u.isEmpty {
+						return !existingImportedUUIDs.contains(u)
+					}
+					return !initialImported.contains(where: { $0.objectID == item.objectID })
+				}) {
 					targetImported = found
 					break
 				}
-				try? await Task.sleep(nanoseconds: 200_000_000)
+				try? await Task.sleep(nanoseconds: 150_000_000)
 			}
 
 			try? FileManager.default.removeItem(at: localIPAURL)
 
-			guard let importedApp = targetImported else {
+			let latestImported = targetImported ?? ((try? context.fetch(impReq))?.first)
+			guard let importedApp = latestImported else {
 				self.errorMessage = "تعذر تجهيز ملف التطبيق، حاول مرة أخرى."
 				self.cancelSilentInstall()
 				return
 			}
 
-			self.progressValue = 0.74
-			self.startSmoothProgress(cap: 0.88, step: 0.008)
+			if self.progressValue < 0.80 {
+				self.progressValue = 0.80
+			}
+			self.startSmoothProgress(cap: 0.99, step: 0.025)
 			let options = OptionsManager.shared.options
 
 			FR.signPackageFile(
@@ -2953,20 +3029,26 @@ class RoomStoreViewModel: ObservableObject {
 						Storage.shared.deleteApp(for: importedApp)
 					}
 
-					self.progressValue = 0.90
-					self.startSmoothProgress(cap: 0.98, step: 0.01)
+					if self.progressValue < 0.95 {
+						self.progressValue = 0.95
+					}
 
 					Task {
 						var newestSigned: Signed? = nil
-						for _ in 0..<60 {
+						for _ in 0..<80 {
 							if self.installStage == .idle { return }
 							context.refreshAllObjects()
 							let currentSigned = (try? context.fetch(sigReq)) ?? []
-							if let found = currentSigned.first(where: { !existingSignedUUIDs.contains($0.uuid ?? "") }) {
+							if let found = currentSigned.first(where: { item in
+								if let u = item.uuid, !u.isEmpty {
+									return !existingSignedUUIDs.contains(u)
+								}
+								return !initialSigned.contains(where: { $0.objectID == item.objectID })
+							}) {
 								newestSigned = found
 								break
 							}
-							try? await Task.sleep(nanoseconds: 200_000_000)
+							try? await Task.sleep(nanoseconds: 150_000_000)
 						}
 
 						guard let signedApp = newestSigned ?? ((try? context.fetch(sigReq))?.first) else {
@@ -3032,7 +3114,7 @@ class RoomStoreViewModel: ObservableObject {
 					}
 
 					elapsedTicks += 1
-					if !hasStartedSystemInstall && elapsedTicks >= 28 {
+					if !hasStartedSystemInstall && elapsedTicks >= 36 {
 						self.installStage = .installed
 						try? await Task.sleep(nanoseconds: 2_200_000_000)
 						self.advanceQueueOrFinish()
@@ -3139,6 +3221,7 @@ struct RoomTodayView: View {
 			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
 		}
 		.refreshable {
+			viewModel.rotateAppsAndGamesOrder(stepCount: 5)
 			await viewModel.refreshAllFromGitHub()
 		}
 		.background(Color.black.ignoresSafeArea())
@@ -3199,7 +3282,7 @@ struct TodayVisualCard: View {
 
 			VStack(alignment: .leading, spacing: 14) {
 				HStack {
-					Text("متوفر الآن")
+					Text("متوفر الآن • \(app.size)")
 						.font(.caption2.bold())
 						.foregroundStyle(.white)
 						.padding(.horizontal, 10)
@@ -3242,7 +3325,7 @@ struct TodayVisualCard: View {
 							.foregroundStyle(.white)
 							.lineLimit(1)
 
-						Text("\(app.category == "games" ? "ألعاب مهكرة" : "تطبيقات") • \(app.version)")
+						Text("\(app.category == "games" ? "ألعاب مهكرة" : "تطبيقات") • \(app.version) • \(app.size)")
 							.font(.caption2)
 							.foregroundStyle(.white.opacity(0.7))
 							.lineLimit(1)
@@ -3454,6 +3537,9 @@ struct RoomAppsView: View {
 			.padding(.top, 10)
 			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
 		}
+		.refreshable {
+			viewModel.rotateAppsAndGamesOrder(stepCount: 5)
+		}
 		.background(Color.black.ignoresSafeArea())
 		.environment(\.layoutDirection, .rightToLeft)
 		.sheet(item: $selectedApp) { app in
@@ -3557,6 +3643,9 @@ struct RoomGamesView: View {
 			.padding(.top, 10)
 			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
 		}
+		.refreshable {
+			viewModel.rotateAppsAndGamesOrder(stepCount: 5)
+		}
 		.background(Color.black.ignoresSafeArea())
 		.environment(\.layoutDirection, .rightToLeft)
 		.sheet(item: $selectedApp) { app in
@@ -3593,7 +3682,7 @@ struct FeaturedHorizontalCard: View {
 						.shadow(color: .black.opacity(0.4), radius: 6, y: 3)
 
 					VStack(alignment: .leading, spacing: 3) {
-						Text(badge)
+						Text("\(badge) • \(app.size)")
 							.font(.caption.bold())
 							.foregroundStyle(Color.accentColor)
 						Text(app.name)
@@ -3616,7 +3705,7 @@ struct FeaturedHorizontalCard: View {
 	}
 }
 
-// MARK: - واجهة البحث (بحث خلفي سريع لـ 50,000+ تطبيق بدون أي لاك)
+// MARK: - واجهة البحث (بحث خلفي سريع لـ 50,000+ تطبيق + زر إغلاق الكيبورد X)
 struct RoomSearchView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@State private var searchText = ""
@@ -3627,6 +3716,7 @@ struct RoomSearchView: View {
 	@State private var selectedApp: RoomStoreApp? = nil
 	@State private var showSettings = false
 	@State private var showNotifications = false
+	@FocusState private var isSearchFocused: Bool
 
 	struct BrowseCat: Identifiable {
 		let id = UUID()
@@ -3666,25 +3756,48 @@ struct RoomSearchView: View {
 				.padding(.horizontal)
 
 				HStack(spacing: 10) {
-					Image(systemName: "magnifyingglass")
-						.foregroundStyle(.gray)
-					TextField("ابحث بين \(RoomNumberFormatter.format(viewModel.allApps.count)) تطبيق ولعبة...", text: $searchText)
-						.foregroundStyle(.white)
-					if !searchText.isEmpty {
-						Button { searchText = "" } label: {
-							Image(systemName: "xmark.circle.fill")
+					if isSearchFocused || !searchText.isEmpty {
+						Button {
+							UIImpactFeedbackGenerator(style: .light).impactOccurred()
+							searchText = ""
+							isSearchFocused = false
+						} label: {
+							Circle()
+								.fill(Color(white: 0.18))
+								.frame(width: 40, height: 40)
+								.overlay(
+									Image(systemName: "xmark")
+										.font(.system(size: 16, weight: .bold))
+										.foregroundStyle(.white)
+								)
+						}
+						.buttonStyle(.plain)
+						.transition(.scale.combined(with: .opacity))
+					}
+
+					HStack(spacing: 10) {
+						Image(systemName: "magnifyingglass")
+							.foregroundStyle(.gray)
+						TextField("ألعاب وتطبيقات ومقالات والمزيد", text: $searchText)
+							.foregroundStyle(.white)
+							.focused($isSearchFocused)
+						if !searchText.isEmpty {
+							Button { searchText = "" } label: {
+								Image(systemName: "xmark.circle.fill")
+									.foregroundStyle(.gray)
+							}
+						} else {
+							Image(systemName: "mic.fill")
 								.foregroundStyle(.gray)
 						}
-					} else {
-						Image(systemName: "mic.fill")
-							.foregroundStyle(.gray)
 					}
+					.padding(.horizontal, 12)
+					.padding(.vertical, 10)
+					.background(Color(white: 0.14))
+					.clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 				}
-				.padding(.horizontal, 12)
-				.padding(.vertical, 10)
-				.background(Color(white: 0.12))
-				.clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 				.padding(.horizontal)
+				.animation(.easeInOut(duration: 0.2), value: isSearchFocused)
 
 				VStack(alignment: .leading, spacing: 12) {
 					HStack(spacing: 6) {
@@ -3709,7 +3822,7 @@ struct RoomSearchView: View {
 											.font(.headline)
 											.foregroundStyle(.white)
 											.lineLimit(1)
-										Text(app.subtitle)
+										Text("\(app.subtitle) • \(app.size)")
 											.font(.caption)
 											.foregroundStyle(.gray)
 											.lineLimit(1)
@@ -3728,6 +3841,7 @@ struct RoomSearchView: View {
 								}
 								.contentShape(Rectangle())
 								.onTapGesture {
+									isSearchFocused = false
 									selectedApp = app
 								}
 
@@ -3777,6 +3891,7 @@ struct RoomSearchView: View {
 							ForEach(categories) { cat in
 								Button {
 									UIImpactFeedbackGenerator(style: .light).impactOccurred()
+									isSearchFocused = false
 									activeCategorySheet = cat
 								} label: {
 									ZStack {
@@ -3813,6 +3928,7 @@ struct RoomSearchView: View {
 			.padding(.top, 10)
 			.padding(.bottom, viewModel.installStage != .idle ? 150 : 95)
 		}
+		.scrollDismissesKeyboard(.interactively)
 		.task(id: "\(searchText)_\(viewModel.allApps.count)") {
 			let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
 			visibleLimit = 40
@@ -4175,6 +4291,8 @@ struct RoomAppDetailView: View {
 							HStack(spacing: 8) {
 								Text("v\(app.version)")
 								Text("•")
+								Text(app.size)
+								Text("•")
 								Text("\(app.safeDownloads) تحميل")
 							}
 							.font(.caption)
@@ -4454,7 +4572,7 @@ struct RoomAppDetailView: View {
 								} else if isThisAppActive && viewModel.installStage == .installing {
 									ProgressView()
 										.tint(.white)
-									Text("جارِ تثبيت التطبيق...")
+									Text("جاري الترقية والتثبيت")
 										.font(.headline)
 								} else if isThisAppActive && viewModel.installStage == .installed {
 									Image(systemName: "checkmark.circle.fill")
@@ -4667,7 +4785,7 @@ struct RoomInstallQueueSheet: View {
 											.font(.caption.bold())
 											.foregroundStyle(.green)
 									} else if viewModel.installStage == .installing {
-										Text("جارِ تثبيت التطبيق...")
+										Text("جاري الترقية والتثبيت")
 											.font(.caption)
 											.foregroundStyle(Color.accentColor)
 									} else if viewModel.installStage == .downloading {
@@ -4770,7 +4888,7 @@ struct RoomFloatingInstallBar: View {
 		HStack(spacing: 12) {
 			Button(action: onTap) {
 				HStack(spacing: 12) {
-					RoomAppIconView(urlString: app.iconURL, size: 42, radius: 11)
+					RoomAppIconView(urlString: app.iconURL, size: 44, radius: 12)
 
 					VStack(alignment: .leading, spacing: 5) {
 						HStack(spacing: 6) {
@@ -4799,10 +4917,9 @@ struct RoomFloatingInstallBar: View {
 							.font(.caption)
 						} else if viewModel.installStage == .installing {
 							HStack(spacing: 4) {
-								Text("تم التوقيع ✓")
-									.foregroundStyle(.green)
-								Text("• جارِ تثبيت التطبيق...")
-									.foregroundStyle(.gray)
+								Text("جاري الترقية والتثبيت")
+									.foregroundStyle(Color.accentColor)
+									.fontWeight(.semibold)
 							}
 							.font(.caption)
 							.lineLimit(1)
@@ -4820,10 +4937,10 @@ struct RoomFloatingInstallBar: View {
 							ZStack(alignment: .leading) {
 								Capsule()
 									.fill(Color.white.opacity(0.14))
-									.frame(height: 3.5)
+									.frame(height: 4)
 								Capsule()
 									.fill(viewModel.installStage == .installed || viewModel.installStage == .installing ? Color.green : Color.accentColor)
-									.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 3.5)
+									.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 4)
 									.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
 							}
 						}
@@ -4839,10 +4956,10 @@ struct RoomFloatingInstallBar: View {
 				Button(action: onActionTap) {
 					Text("تثبيت")
 						.font(.caption.bold())
-						.padding(.horizontal, 12)
-						.padding(.vertical, 6)
-						.background(Color.accentColor)
-						.foregroundStyle(.white)
+						.padding(.horizontal, 14)
+						.padding(.vertical, 7)
+						.background(Color.white)
+						.foregroundStyle(.black)
 						.clipShape(Capsule())
 				}
 			}
@@ -4851,24 +4968,24 @@ struct RoomFloatingInstallBar: View {
 				viewModel.cancelSilentInstall()
 			} label: {
 				Circle()
-					.fill(Color.white.opacity(0.12))
-					.frame(width: 28, height: 28)
+					.fill(Color.white.opacity(0.14))
+					.frame(width: 30, height: 30)
 					.overlay(
 						Image(systemName: "xmark")
 							.font(.caption2.bold())
-							.foregroundStyle(.white.opacity(0.8))
+							.foregroundStyle(.white.opacity(0.88))
 					)
 			}
 		}
 		.padding(.horizontal, 14)
-		.padding(.vertical, 10)
-		.background(Color(white: 0.13).opacity(0.98))
+		.padding(.vertical, 11)
+		.background(Color(white: 0.14).opacity(0.98))
 		.overlay(
-			RoundedRectangle(cornerRadius: 18, style: .continuous)
-				.stroke(Color.white.opacity(0.1), lineWidth: 1)
+			RoundedRectangle(cornerRadius: 20, style: .continuous)
+				.stroke(Color.white.opacity(0.12), lineWidth: 1)
 		)
-		.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-		.shadow(color: .black.opacity(0.55), radius: 14, y: 6)
+		.clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+		.shadow(color: .black.opacity(0.60), radius: 16, y: 8)
 		.environment(\.layoutDirection, .rightToLeft)
 	}
 }
@@ -4945,7 +5062,7 @@ struct RoomStoreAppRow: View {
 						.font(.headline)
 						.foregroundStyle(.white)
 						.lineLimit(1)
-					Text(app.subtitle)
+					Text("\(app.subtitle) • \(app.size)")
 						.font(.caption)
 						.foregroundStyle(.gray)
 						.lineLimit(1)
