@@ -24,6 +24,49 @@ final class RoomAPI {
 		let mandatory: Bool
 		let notes: String
 		let installUrl: String
+
+		enum CodingKeys: String, CodingKey {
+			case hasUpdate, has_update, updateAvailable, update_available
+			case version, newVersion, new_version
+			case mandatory, forceUpdate, force_update, isMandatory
+			case notes, message, changelog, body
+			case installUrl, install_url, downloadURL, download_url, url, ipa_url
+		}
+
+		init(from decoder: Decoder) throws {
+			let c = try decoder.container(keyedBy: CodingKeys.self)
+
+			func decodeFlexBool(_ keys: [CodingKeys]) -> Bool? {
+				for k in keys {
+					if let b = try? c.decode(Bool.self, forKey: k) { return b }
+					if let i = try? c.decode(Int.self, forKey: k) { return i != 0 }
+					if let s = try? c.decode(String.self, forKey: k) {
+						let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+						if ["true", "1", "yes"].contains(low) { return true }
+						if ["false", "0", "no"].contains(low) { return false }
+					}
+				}
+				return nil
+			}
+
+			func decodeFlexString(_ keys: [CodingKeys]) -> String {
+				for k in keys {
+					if let s = try? c.decode(String.self, forKey: k) {
+						let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+						if !trimmed.isEmpty { return trimmed }
+					}
+					if let i = try? c.decode(Int.self, forKey: k) { return "\(i)" }
+					if let d = try? c.decode(Double.self, forKey: k) { return "\(d)" }
+				}
+				return ""
+			}
+
+			self.hasUpdate = decodeFlexBool([.hasUpdate, .has_update, .updateAvailable, .update_available]) ?? false
+			self.version = decodeFlexString([.version, .newVersion, .new_version])
+			self.mandatory = decodeFlexBool([.mandatory, .forceUpdate, .force_update, .isMandatory]) ?? false
+			self.notes = decodeFlexString([.notes, .message, .changelog, .body])
+			self.installUrl = decodeFlexString([.installUrl, .install_url, .downloadURL, .download_url, .url, .ipa_url])
+		}
 	}
 
 	struct NotificationItem: Decodable {
@@ -141,6 +184,42 @@ final class RoomImageCache: @unchecked Sendable {
 	}
 }
 
+// MARK: - مستمع النقر على إشعار التحديث لفتح واجهة التحديث الزرقاء فوراً
+final class RoomNotificationDelegateBridge: NSObject, UNUserNotificationCenterDelegate {
+	static let shared = RoomNotificationDelegateBridge()
+	var onUpdateNotificationTapped: (() -> Void)?
+
+	func installIfNeeded() {
+		let center = UNUserNotificationCenter.current()
+		if center.delegate == nil {
+			center.delegate = self
+		}
+	}
+
+	func userNotificationCenter(
+		_ center: UNUserNotificationCenter,
+		willPresent notification: UNNotification,
+		withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+	) {
+		completionHandler([.banner, .sound, .badge])
+	}
+
+	func userNotificationCenter(
+		_ center: UNUserNotificationCenter,
+		didReceive response: UNNotificationResponse,
+		withCompletionHandler completionHandler: @escaping () -> Void
+	) {
+		let id = response.notification.request.identifier.lowercased()
+		let title = response.notification.request.content.title.lowercased()
+		if id.contains("store_update") || title.contains("room") || title.contains("تحديث جديد") {
+			DispatchQueue.main.async {
+				self.onUpdateNotificationTapped?()
+			}
+		}
+		completionHandler()
+	}
+}
+
 struct TabbarView: View {
 	@State private var selectedTab: TabEnum = TabEnum.defaultTabs.first {
 		let k = "\($0) \($0.title)".lowercased()
@@ -250,6 +329,12 @@ struct TabbarView: View {
 		.animation(.easeInOut(duration: 0.25), value: roomStoreVM.availableStoreUpdate)
 		.task {
 			Self.applyOptimalInstallDefaults()
+			RoomNotificationDelegateBridge.shared.installIfNeeded()
+			RoomNotificationDelegateBridge.shared.onUpdateNotificationTapped = {
+				Task { @MainActor in
+					await roomStoreVM.checkForStoreSelfUpdate(forceOpenFallback: true)
+				}
+			}
 			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
 			roomStoreVM.requestNotificationPermissionIfNeeded()
@@ -478,8 +563,13 @@ struct RoomNotificationCenterView: View {
 								ForEach(filteredItems) { item in
 									RoomNotificationCardRow(item: item) {
 										viewModel.markNotificationRead(item.id)
-										if let bID = item.relatedBundleId,
-										   let matched = viewModel.allApps.first(where: { $0.safeBundleId == bID }) {
+										if item.id.hasPrefix("store_update_") || item.title.lowercased().contains("تحديث جديد لتطبيق room") {
+											dismiss()
+											Task {
+												await viewModel.checkForStoreSelfUpdate(forceOpenFallback: true)
+											}
+										} else if let bID = item.relatedBundleId,
+												  let matched = viewModel.allApps.first(where: { $0.safeBundleId == bID }) {
 											selectedAppFromNotif = matched
 										}
 									}
@@ -1802,19 +1892,13 @@ class RoomStoreViewModel: ObservableObject {
 		list = pinned + rest
 	}
 
+	// تبديل أماكن التطبيقات والألعاب فقط مع إبقاء بطاقات «اليوم» ثابتة دون تغيير أفتاراتها
 	func rotateAppsAndGamesOrder(stepCount: Int = 3) {
 		rotateSingleList(&appsList, stepCount: stepCount)
 		rotateSingleList(&gamesList, stepCount: stepCount)
 		for (key, var bucket) in appsBySubCategory {
 			rotateSingleList(&bucket, stepCount: stepCount)
 			appsBySubCategory[key] = bucket
-		}
-		if !hasCustomTodayCardsFromPanel && todayFeatured.count > 1 {
-			let moves = min(max(1, stepCount), todayFeatured.count - 1)
-			for _ in 0..<moves {
-				let lastItem = todayFeatured.removeLast()
-				todayFeatured.insert(lastItem, at: 0)
-			}
 		}
 	}
 
@@ -1934,7 +2018,7 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
-	// MARK: - إشعارات كل 5 دقائق (300 ثانية) من التطبيق
+	// MARK: - إشعارات تحديثات التطبيقات كل 5 دقائق (300 ثانية)
 	func syncContinuousAppUpdateNotifications() {
 		let defaults = UserDefaults.standard
 		let notifEnabled = defaults.object(forKey: "Room.notifEnabled") == nil ? true : defaults.bool(forKey: "Room.notifEnabled")
@@ -2158,34 +2242,7 @@ class RoomStoreViewModel: ObservableObject {
 	}
 
 	// 6) فحص تحديث تطبيق المتجر من لوحة التحكم (/api/app-update/?version=...) مع احتياطي GitHub
-	func checkForStoreSelfUpdate() async {
-		struct FlexibleUpdatePayload: Decodable {
-			let hasUpdate: Bool?
-			let version: String?
-			let mandatory: Bool?
-			let forceUpdate: Bool?
-			let notes: String?
-			let message: String?
-			let title: String?
-			let installUrl: String?
-			let downloadURL: String?
-			let url: String?
-
-			var resolvedVersion: String {
-				(version ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-			}
-			var resolvedMandatory: Bool {
-				mandatory ?? forceUpdate ?? false
-			}
-			var resolvedNotes: String {
-				let n = (notes ?? message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-				return n.isEmpty ? "تحديث جديد للمتجر بمميزات أفضل وحماية أقوى وسرعة في التثبيت" : n
-			}
-			var resolvedURL: String {
-				(installUrl ?? downloadURL ?? url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-			}
-		}
-
+	func checkForStoreSelfUpdate(forceOpenFallback: Bool = false) async {
 		let installedVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
 		let encodedVersion = installedVersion.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? installedVersion
 		let notifEnabled = UserDefaults.standard.object(forKey: "Room.notifEnabled") == nil ? true : UserDefaults.standard.bool(forKey: "Room.notifEnabled")
@@ -2196,24 +2253,24 @@ class RoomStoreViewModel: ObservableObject {
 				req.cachePolicy = .reloadIgnoringLocalCacheData
 				req.timeoutInterval = 12
 				let (data, _) = try await URLSession.shared.data(for: req)
-				let res = try JSONDecoder().decode(FlexibleUpdatePayload.self, from: data)
+				let res = try JSONDecoder().decode(RoomAPI.AppUpdateResponse.self, from: data)
 
-				let ver = res.resolvedVersion.isEmpty ? "جديد" : res.resolvedVersion
-				let isNewer = !res.resolvedVersion.isEmpty && res.resolvedVersion.compare(installedVersion, options: .numeric) == .orderedDescending
+				let ver = res.version.isEmpty ? "2.0.0" : res.version
+				let isNewer = !res.version.isEmpty && res.version.compare(installedVersion, options: .numeric) == .orderedDescending
 
-				if (res.hasUpdate == true) || isNewer {
+				if res.hasUpdate || isNewer || forceOpenFallback {
 					let mapped = RoomStoreUpdateInfo(
 						version: ver,
-						title: res.title ?? "تحديث جديد متاح",
-						message: res.resolvedNotes,
-						downloadURL: res.resolvedURL,
-						forceUpdate: res.resolvedMandatory
+						title: "تحديث جديد متاح",
+						message: res.notes.isEmpty ? "تحديث جديد للمتجر بمميزات أفضل وحماية أقوى وسرعة في التثبيت" : res.notes,
+						downloadURL: res.installUrl,
+						forceUpdate: res.mandatory
 					)
 					self.availableStoreUpdate = mapped
 					appendNotificationToFeed(
 						id: "store_update_\(ver)",
-						title: "تحديث جديد لمتجر Room (\(ver)) 🚀",
-						body: mapped.message ?? "يتوفر إصدار جديد من متجر Room.",
+						title: "تحديث جديد لتطبيق room (v\(ver)) 🚀",
+						body: mapped.message ?? "يتوفر إصدار جديد من التطبيق (v\(ver)). اضغط للتحديث الآن.",
 						category: "update",
 						alsoSendSystemBanner: notifEnabled,
 						bannerDelaySeconds: 2.0
@@ -2231,12 +2288,11 @@ class RoomStoreViewModel: ObservableObject {
 			let (data, _) = try await URLSession.shared.data(for: req)
 			let remoteInfo = try JSONDecoder().decode(RoomStoreUpdateInfo.self, from: data)
 
-			if !remoteInfo.version.isEmpty,
-			   remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending {
+			if (!remoteInfo.version.isEmpty && remoteInfo.version.compare(installedVersion, options: .numeric) == .orderedDescending) || forceOpenFallback {
 				self.availableStoreUpdate = remoteInfo
 				appendNotificationToFeed(
 					id: "store_update_\(remoteInfo.version)",
-					title: remoteInfo.title ?? "تحديث جديد لمتجر Room (\(remoteInfo.version)) 🚀",
+					title: remoteInfo.title ?? "تحديث جديد لتطبيق room (v\(remoteInfo.version)) 🚀",
 					body: remoteInfo.message ?? "يتوفر إصدار جديد من متجر Room بمميزات وحماية أقوى.",
 					category: "update",
 					alsoSendSystemBanner: notifEnabled,
@@ -2546,7 +2602,7 @@ class RoomStoreViewModel: ObservableObject {
 			let starter = Self.featuredStarterApps
 			allApps = starter
 			appsList = starter
-			if !hasCustomTodayCardsFromPanel {
+			if !hasCustomTodayCardsFromPanel && todayFeatured.isEmpty {
 				todayFeatured = starter
 			}
 		}
@@ -2627,7 +2683,8 @@ class RoomStoreViewModel: ObservableObject {
 					self.appsList = existingPinnedApps + parsed.appsList.filter { !pinnedSet.contains($0.id) }
 					self.gamesList = existingPinnedGames + parsed.gamesList.filter { !pinnedSet.contains($0.id) }
 
-					if !self.hasCustomTodayCardsFromPanel {
+					// تثبيت بطاقات «اليوم» وعدم تبديلها بعد تحميلها أول مرة
+					if !self.hasCustomTodayCardsFromPanel && self.todayFeatured.count <= 1 {
 						self.todayFeatured = parsed.todayFeatured
 					}
 
@@ -3164,7 +3221,7 @@ class RoomStoreViewModel: ObservableObject {
 	static let featuredStarterApps: [RoomStoreApp] = [instagramBeeApp]
 }
 
-// MARK: - واجهة اليوم (10 بطاقات كبيرة + العداد الدقيق بالأعلى)
+// MARK: - واجهة اليوم (بطاقات ثابتة لا تتبدل أفتاراتها)
 struct RoomTodayView: View {
 	@ObservedObject var viewModel: RoomStoreViewModel
 	@State private var selectedApp: RoomStoreApp? = nil
