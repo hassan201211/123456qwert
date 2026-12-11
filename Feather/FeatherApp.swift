@@ -59,6 +59,11 @@ struct FeatherApp: App {
                 }
             }
             .onAppear {
+                // بدء تحميل التطبيقات وبطاقات «اليوم» والصور فوراً أثناء تشغيل فيديو البداية
+                Task { @MainActor in
+                    RoomStoreViewModel.shared.preloadOnAppLaunch()
+                }
+                
                 if let style = UIUserInterfaceStyle(rawValue: UserDefaults.standard.integer(forKey: "Feather.userInterfaceStyle")) {
                     UIApplication.topViewController()?.view.window?.overrideUserInterfaceStyle = style
                 }
