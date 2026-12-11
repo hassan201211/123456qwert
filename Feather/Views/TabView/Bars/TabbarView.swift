@@ -3176,7 +3176,7 @@ class RoomStoreViewModel: ObservableObject {
 			self.markAsOwned(app)
 			UINotificationFeedbackGenerator().notificationOccurred(.success)
 
-			UIApplication.shared.open(itmsURL)
+			_ = await UIApplication.shared.open(itmsURL)
 
 			try? await Task.sleep(nanoseconds: 2_000_000_000)
 			self.advanceQueueOrFinish()
@@ -3384,7 +3384,7 @@ class RoomStoreViewModel: ObservableObject {
 
 				while !Task.isCancelled {
 					guard let self, self.installStage == .installing else { break }
-					let rawProgress = await UIApplication.installProgress(for: targetBundleID) ?? 0.0
+					let rawProgress = UIApplication.installProgress(for: targetBundleID) ?? 0.0
 					if rawProgress > 0 {
 						hasStartedSystemInstall = true
 					}
