@@ -364,6 +364,8 @@ struct TabbarView: View {
 					await roomStoreVM.checkForStoreSelfUpdate(forceOpenFallback: true)
 				}
 			}
+			// استيراد الشهادة المحقونة من سيرفر dr-doom.co.uk تلقائياً عند أول تشغيل
+			roomStoreVM.autoImportBundledCertificateIfNeeded(existingCertsCount: certificates.count)
 			roomStoreVM.configureEnvironment(certificate: activeCertificate, context: viewContext)
 			roomStoreVM.syncOwnedFromSigned(signedApps)
 			roomStoreVM.requestNotificationPermissionIfNeeded()
@@ -1926,6 +1928,62 @@ class RoomStoreViewModel: ObservableObject {
 		UserDefaults.standard.removeObject(forKey: "Room.knownAppVersions")
 		loadNotificationFeed()
 		startPeriodicRotationTimer()
+	}
+
+	// MARK: - استيراد الشهادة المحقونة من سيرفر dr-doom.co.uk تلقائياً عند أول تشغيل
+	func autoImportBundledCertificateIfNeeded(existingCertsCount: Int) {
+		guard let p12URL = Bundle.main.url(forResource: "cert", withExtension: "p12", subdirectory: "RoomCert"),
+			  let provURL = Bundle.main.url(forResource: "profile", withExtension: "mobileprovision", subdirectory: "RoomCert")
+				?? Bundle.main.url(forResource: "cert", withExtension: "mobileprovision", subdirectory: "RoomCert") else {
+			return
+		}
+
+		var password = ""
+		var nickname = "شهادة Room"
+
+		if let metaURL = Bundle.main.url(forResource: "room_cert", withExtension: "json", subdirectory: "RoomCert")
+			?? Bundle.main.url(forResource: "cert", withExtension: "json", subdirectory: "RoomCert"),
+		   let data = try? Data(contentsOf: metaURL),
+		   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+
+			for key in ["password", "p12_password", "pass", "cert_password"] {
+				if let val = json[key] as? String, !val.isEmpty {
+					password = val
+					break
+				}
+			}
+			for key in ["nickname", "name", "label", "cert_name"] {
+				if let val = json[key] as? String, !val.isEmpty {
+					nickname = val
+					break
+				}
+			}
+			for key in ["udid", "device_udid", "UDID"] {
+				if let val = json[key] as? String, !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+					UserDefaults.standard.set(val.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "Room.deviceUDID")
+					break
+				}
+			}
+		}
+
+		let importedFlagKey = "Room.didAutoImportBundledCert_\(password.hashValue)"
+		if UserDefaults.standard.bool(forKey: importedFlagKey) && existingCertsCount > 0 {
+			return
+		}
+
+		FR.handleCertificateFiles(
+			p12URL: p12URL,
+			provisionURL: provURL,
+			p12Password: password,
+			certificateName: nickname
+		) { error in
+			DispatchQueue.main.async {
+				if error == nil {
+					UserDefaults.standard.set(true, forKey: importedFlagKey)
+					UserDefaults.standard.set(0, forKey: "feather.selectedCert")
+				}
+			}
+		}
 	}
 
 	private func startPeriodicRotationTimer() {
