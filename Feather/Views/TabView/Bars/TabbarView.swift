@@ -4871,4 +4871,398 @@ struct RoomInstallQueueSheet: View {
 				.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 			} else {
 				ScrollView(showsIndicators: false) {
-					VStack(spacing: 10)
+					VStack(spacing: 10) {
+						if let current = viewModel.activeApp, viewModel.installStage != .idle {
+							HStack(spacing: 12) {
+								RoomAppIconView(urlString: current.iconURL, size: 46, radius: 12)
+
+								VStack(alignment: .leading, spacing: 5) {
+									Text(current.name)
+										.font(.subheadline.bold())
+										.foregroundStyle(.white)
+										.lineLimit(1)
+
+									if viewModel.installStage == .installed {
+										Text("تم التثبيت ✓")
+											.font(.caption.bold())
+											.foregroundStyle(.green)
+									} else if viewModel.installStage == .installing {
+										Text("جاري الترقية والتثبيت")
+											.font(.caption)
+											.foregroundStyle(Color.accentColor)
+									} else if viewModel.installStage == .downloading {
+										Text("جارِ التحميل \(percentInt)%")
+											.font(.caption)
+											.foregroundStyle(.gray)
+									} else {
+										Text("جارِ التوقيع \(percentInt)%")
+											.font(.caption)
+											.foregroundStyle(.gray)
+									}
+
+									GeometryReader { geo in
+										ZStack(alignment: .leading) {
+											Capsule()
+												.fill(Color.white.opacity(0.14))
+												.frame(height: 3.5)
+											Capsule()
+												.fill(viewModel.installStage == .installed ? Color.green : Color.accentColor)
+												.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 3.5)
+										}
+									}
+									.frame(height: 4)
+								}
+
+								Spacer()
+
+								Button {
+									viewModel.cancelSilentInstall()
+								} label: {
+									Text("إزالة")
+										.font(.caption.bold())
+										.padding(.horizontal, 12)
+										.padding(.vertical, 7)
+										.background(Color.white.opacity(0.12))
+										.foregroundStyle(.white)
+										.clipShape(Capsule())
+								}
+							}
+							.padding(12)
+							.background(Color(white: 0.13))
+							.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+						}
+
+						ForEach(viewModel.queuedApps) { queued in
+							HStack(spacing: 12) {
+								RoomAppIconView(urlString: queued.iconURL, size: 44, radius: 11)
+
+								VStack(alignment: .leading, spacing: 3) {
+									Text(queued.name)
+										.font(.subheadline.bold())
+										.foregroundStyle(.white)
+										.lineLimit(1)
+									Text("في الانتظار • \(queued.size)")
+										.font(.caption)
+										.foregroundStyle(.gray)
+								}
+
+								Spacer()
+
+								Button {
+									viewModel.removeFromQueue(queued)
+								} label: {
+									Text("إزالة")
+										.font(.caption.bold())
+										.padding(.horizontal, 12)
+										.padding(.vertical, 7)
+										.background(Color.white.opacity(0.12))
+										.foregroundStyle(.white)
+										.clipShape(Capsule())
+								}
+							}
+							.padding(12)
+							.background(Color(white: 0.11))
+							.clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+						}
+					}
+				}
+			}
+
+			Spacer(minLength: 0)
+		}
+		.padding(.horizontal, 18)
+		.background(Color(white: 0.08).ignoresSafeArea())
+		.environment(\.layoutDirection, .rightToLeft)
+	}
+}
+
+struct RoomFloatingInstallBar: View {
+	let app: RoomStoreApp
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var onTap: () -> Void
+	var onActionTap: () -> Void
+
+	private var percentInt: Int {
+		Int(min(max(viewModel.progressValue * 100, 0), 100))
+	}
+
+	var body: some View {
+		HStack(spacing: 12) {
+			Button(action: onTap) {
+				HStack(spacing: 12) {
+					RoomAppIconView(urlString: app.iconURL, size: 44, radius: 12)
+
+					VStack(alignment: .leading, spacing: 5) {
+						HStack(spacing: 6) {
+							Text(app.name)
+								.font(.subheadline.bold())
+								.foregroundStyle(.white)
+								.lineLimit(1)
+
+							if !viewModel.queuedApps.isEmpty {
+								Text("+\(viewModel.queuedApps.count)")
+									.font(.system(size: 10, weight: .bold))
+									.padding(.horizontal, 6)
+									.padding(.vertical, 2)
+									.background(Color.accentColor.opacity(0.28))
+									.foregroundStyle(Color.accentColor)
+									.clipShape(Capsule())
+							}
+						}
+
+						if viewModel.installStage == .installed {
+							HStack(spacing: 4) {
+								Text("تم التثبيت ✓")
+									.foregroundStyle(.green)
+									.fontWeight(.semibold)
+							}
+							.font(.caption)
+						} else if viewModel.installStage == .installing {
+							HStack(spacing: 4) {
+								Text("جاري الترقية والتثبيت")
+									.foregroundStyle(Color.accentColor)
+									.fontWeight(.semibold)
+							}
+							.font(.caption)
+							.lineLimit(1)
+						} else if viewModel.installStage == .downloading {
+							Text("جارِ التحميل \(percentInt)%")
+								.font(.caption)
+								.foregroundStyle(.gray)
+						} else {
+							Text("جارِ التوقيع \(percentInt)%")
+								.font(.caption)
+								.foregroundStyle(.gray)
+						}
+
+						GeometryReader { geo in
+							ZStack(alignment: .leading) {
+								Capsule()
+									.fill(Color.white.opacity(0.14))
+									.frame(height: 4)
+								Capsule()
+									.fill(viewModel.installStage == .installed || viewModel.installStage == .installing ? Color.green : Color.accentColor)
+									.frame(width: max(8, geo.size.width * viewModel.progressValue), height: 4)
+									.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
+							}
+						}
+						.frame(height: 4)
+					}
+				}
+			}
+			.buttonStyle(.plain)
+
+			Spacer()
+
+			if viewModel.installStage == .installing {
+				Button(action: onActionTap) {
+					Text("تثبيت")
+						.font(.caption.bold())
+						.padding(.horizontal, 14)
+						.padding(.vertical, 7)
+						.background(Color.white)
+						.foregroundStyle(.black)
+						.clipShape(Capsule())
+				}
+			}
+
+			Button {
+				viewModel.cancelSilentInstall()
+			} label: {
+				Circle()
+					.fill(Color.white.opacity(0.14))
+					.frame(width: 30, height: 30)
+					.overlay(
+						Image(systemName: "xmark")
+							.font(.caption2.bold())
+							.foregroundStyle(.white.opacity(0.88))
+					)
+			}
+		}
+		.padding(.horizontal, 14)
+		.padding(.vertical, 11)
+		.background(Color(white: 0.14).opacity(0.98))
+		.overlay(
+			RoundedRectangle(cornerRadius: 20, style: .continuous)
+				.stroke(Color.white.opacity(0.12), lineWidth: 1)
+		)
+		.clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+		.shadow(color: .black.opacity(0.60), radius: 16, y: 8)
+		.environment(\.layoutDirection, .rightToLeft)
+	}
+}
+
+struct RoomAppActionBadge: View {
+	let app: RoomStoreApp
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var lightStyle: Bool = false
+	var onTap: () -> Void = {}
+
+	var body: some View {
+		Button(action: onTap) {
+			if viewModel.isAppQueued(app) {
+				HStack(spacing: 4) {
+					Image(systemName: "clock")
+						.font(.caption2)
+					Text("في الطابور")
+						.font(.caption.bold())
+				}
+				.padding(.horizontal, 12)
+				.padding(.vertical, 6)
+				.background(Color.white.opacity(0.12))
+				.foregroundStyle(.gray)
+				.clipShape(Capsule())
+			} else if viewModel.isAppInProgress(app) {
+				ZStack {
+					Circle()
+						.stroke(Color.white.opacity(0.18), lineWidth: 2.5)
+					Circle()
+						.trim(from: 0, to: max(0.08, viewModel.progressValue))
+						.stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+						.rotationEffect(.degrees(-90))
+						.animation(.easeOut(duration: 0.25), value: viewModel.progressValue)
+					RoundedRectangle(cornerRadius: 2)
+						.fill(Color.accentColor)
+						.frame(width: 8, height: 8)
+				}
+				.frame(width: 30, height: 30)
+			} else if viewModel.isAppOwned(app) {
+				Text("ممتلك")
+					.font(.subheadline.bold())
+					.padding(.horizontal, 16)
+					.padding(.vertical, 6)
+					.background(lightStyle ? Color.white.opacity(0.18) : Color.white.opacity(0.1))
+					.foregroundStyle(lightStyle ? .white.opacity(0.9) : .gray)
+					.clipShape(Capsule())
+			} else {
+				Text("حصول")
+					.font(.subheadline.bold())
+					.padding(.horizontal, 18)
+					.padding(.vertical, 6)
+					.background(lightStyle ? Color.white.opacity(0.24) : Color.white.opacity(0.15))
+					.foregroundStyle(lightStyle ? .white : Color.accentColor)
+					.clipShape(Capsule())
+			}
+		}
+		.buttonStyle(.plain)
+	}
+}
+
+struct RoomStoreAppRow: View {
+	let app: RoomStoreApp
+	@ObservedObject var viewModel: RoomStoreViewModel
+	var onOpenDetail: () -> Void
+	var onInstallTap: () -> Void
+
+	var body: some View {
+		HStack(spacing: 12) {
+			HStack(spacing: 12) {
+				RoomAppIconView(urlString: app.iconURL, size: 60, radius: 14)
+
+				VStack(alignment: .leading, spacing: 4) {
+					Text(app.name)
+						.font(.headline)
+						.foregroundStyle(.white)
+						.lineLimit(1)
+					Text("\(app.subtitle) • \(app.size)")
+						.font(.caption)
+						.foregroundStyle(.gray)
+						.lineLimit(1)
+				}
+			}
+			.contentShape(Rectangle())
+			.onTapGesture {
+				onOpenDetail()
+			}
+
+			Spacer()
+
+			RoomAppActionBadge(
+				app: app,
+				viewModel: viewModel,
+				onTap: onInstallTap
+			)
+		}
+	}
+}
+
+struct RoomAppIconView: View {
+	let urlString: String
+	let size: CGFloat
+	let radius: CGFloat
+	var fallbackIcon: String = "app.fill"
+	var fallbackColor: Color = Color(white: 0.22)
+
+	@State private var loadedImage: UIImage? = nil
+
+	var body: some View {
+		Group {
+			if let img = loadedImage ?? RoomImageCache.shared.cachedImage(for: urlString) {
+				Image(uiImage: img)
+					.resizable()
+					.scaledToFill()
+			} else {
+				RoundedRectangle(cornerRadius: radius, style: .continuous)
+					.fill(
+						LinearGradient(
+							colors: [fallbackColor, fallbackColor.opacity(0.55)],
+							startPoint: .topLeading,
+							endPoint: .bottomTrailing
+						)
+					)
+					.overlay(
+						Image(systemName: fallbackIcon)
+							.font(.system(size: size * 0.42, weight: .bold))
+							.foregroundStyle(.white.opacity(0.9))
+					)
+			}
+		}
+		.frame(width: size, height: size)
+		.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+		.task(id: urlString) {
+			if let cached = RoomImageCache.shared.cachedImage(for: urlString) {
+				loadedImage = cached
+				return
+			}
+			loadedImage = nil
+			if let fetched = await RoomImageCache.shared.loadImage(from: urlString) {
+				loadedImage = fetched
+			}
+		}
+	}
+}
+
+private struct RoomCachedBackgroundView: View {
+	let urlString: String
+	let blurred: Bool
+
+	@State private var loadedImage: UIImage? = nil
+
+	var body: some View {
+		Group {
+			if let img = loadedImage ?? RoomImageCache.shared.cachedImage(for: urlString) {
+				Image(uiImage: img)
+					.resizable()
+					.scaledToFill()
+					.blur(radius: blurred ? 24 : 0)
+					.opacity(blurred ? 0.68 : 1.0)
+			} else {
+				LinearGradient(
+					colors: [Color(red: 0.08, green: 0.22, blue: 0.38), Color(white: 0.06)],
+					startPoint: .topLeading,
+					endPoint: .bottomTrailing
+				)
+			}
+		}
+		.task(id: urlString) {
+			if let cached = RoomImageCache.shared.cachedImage(for: urlString) {
+				loadedImage = cached
+				return
+			}
+			loadedImage = nil
+			if let fetched = await RoomImageCache.shared.loadImage(from: urlString) {
+				loadedImage = fetched
+			}
+		}
+	}
+}
