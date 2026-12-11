@@ -254,9 +254,9 @@ struct TabbarView: View {
 		return k.contains("اليوم") || k.contains("today") || k.contains("home")
 	} ?? TabEnum.defaultTabs.first ?? .sources
 
-	@StateObject private var roomStoreVM = RoomStoreViewModel()
+	@ObservedObject private var roomStoreVM = RoomStoreViewModel.shared
 	@State private var showInstallQueueSheet = false
-	@AppStorage("Room.hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = false
+	@AppStorage("Room.hasCompletedOnboarding") private var hasCompletedOnboarding: Bool = true
 
 	@Environment(\.managedObjectContext) private var viewContext
 	@Environment(\.scenePhase) private var scenePhase
@@ -304,15 +304,6 @@ struct TabbarView: View {
 				}
 			}
 
-			if let endpointURL = roomStoreVM.silentWebEndpointURL {
-				RoomHiddenWebInstallerView(
-					url: endpointURL,
-					triggerID: roomStoreVM.silentWebTriggerID
-				)
-				.frame(width: 1, height: 1)
-				.opacity(0.01)
-				.allowsHitTesting(false)
-			}
 
 			if roomStoreVM.installStage != .idle,
 			   roomStoreVM.availableStoreUpdate == nil,
@@ -1695,6 +1686,26 @@ struct RoomStoreApp: Identifiable, Codable, Hashable, Sendable {
 	var safeBundleId: String { bundleId ?? "com.room.\(id)" }
 }
 
+private struct LimitedLossyDecodableArray<Element: Decodable>: Decodable {
+	let elements: [Element]
+
+	private struct Dummy: Decodable {}
+
+	init(from decoder: Decoder) throws {
+		var container = try decoder.unkeyedContainer()
+		var result: [Element] = []
+		result.reserveCapacity(1000)
+		while !container.isAtEnd && result.count < 1000 {
+			if let item = try? container.decode(Element.self) {
+				result.append(item)
+			} else {
+				_ = try? container.decode(Dummy.self)
+			}
+		}
+		self.elements = result
+	}
+}
+
 struct RoomStoreRepo: Decodable, Sendable {
 	let name: String?
 	let apps: [RoomStoreApp]
@@ -1706,7 +1717,7 @@ struct RoomStoreRepo: Decodable, Sendable {
 	init(from decoder: Decoder) throws {
 		let c = try decoder.container(keyedBy: CodingKeys.self)
 		self.name = try? c.decode(String.self, forKey: .name)
-		let lossy = try c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .apps)
+		let lossy = try c.decode(LimitedLossyDecodableArray<RoomStoreApp>.self, forKey: .apps)
 		self.apps = lossy.elements
 	}
 }
@@ -1826,6 +1837,8 @@ final class RoomIPADownloader: NSObject, URLSessionDownloadDelegate {
 
 @MainActor
 class RoomStoreViewModel: ObservableObject {
+	static let shared = RoomStoreViewModel()
+
 	enum InstallStage: Equatable {
 		case idle
 		case downloading
@@ -1843,6 +1856,7 @@ class RoomStoreViewModel: ObservableObject {
 
 	@Published var favoriteIDs: Set<String> = []
 	@Published var ownedKeys: Set<String> = []
+	@Published var installedVersionsByKey: [String: String] = [:]
 	@Published var fetchedScreenshotsByBundle: [String: [String]] = [:]
 	@Published var notificationFeed: [RoomStoredNotification] = []
 	@Published var cachedOnboardingIconURLs: [String] = []
@@ -1862,6 +1876,7 @@ class RoomStoreViewModel: ObservableObject {
 
 	@Published var silentWebEndpointURL: URL? = nil
 	@Published var silentWebTriggerID = UUID()
+	private var lastItmsURL: URL? = nil
 
 	private var storedCertificate: CertificatePair? = nil
 	private var storedContext: NSManagedObjectContext? = nil
@@ -1882,11 +1897,15 @@ class RoomStoreViewModel: ObservableObject {
 	private var activeServerInstaller: ServerInstaller? = nil
 
 	private let ownedStorageKey = "Room.ownedAppKeys"
+	private let installedVersionsStorageKey = "Room.installedAppVersions"
 	private let lastKnownCountKey = "Room.lastKnownAppCount"
 	private let seenAdminNotifsKey = "Room.seenAdminNotifIDs"
 	private let feedStorageKey = "Room.savedNotificationFeedV4"
 	private let cachedIconsStorageKey = "Room.cachedOnboardingIcons"
 	private let continuousNotifFileName = "Room_continuous_updates_queue.json"
+	private let appsDiskCacheFileName = "Room_apps_1000_cache.json"
+	private let todayDiskCacheFileName = "Room_today_cards_cache.json"
+	private var didTriggerInitialPreload = false
 
 	// MARK: - روابط لوحة تحكم dr-doom.co.uk + رابط التوقيع على سيرفرك
 	private let adminBaseURL = "https://dr-doom.co.uk"
@@ -1922,12 +1941,93 @@ class RoomStoreViewModel: ObservableObject {
 		if let saved = UserDefaults.standard.array(forKey: ownedStorageKey) as? [String] {
 			self.ownedKeys = Set(saved)
 		}
+		if let savedVers = UserDefaults.standard.dictionary(forKey: installedVersionsStorageKey) as? [String: String] {
+			self.installedVersionsByKey = savedVers
+		}
 		if let savedIcons = UserDefaults.standard.stringArray(forKey: cachedIconsStorageKey) {
 			self.cachedOnboardingIconURLs = savedIcons
 		}
 		UserDefaults.standard.removeObject(forKey: "Room.knownAppVersions")
 		loadNotificationFeed()
+		loadAppsFromDiskCacheImmediately()
 		startPeriodicRotationTimer()
+	}
+
+	// استدعِ هذه الدالة داخل شاشة رائد الفضاء (Splash Screen) ليتم تحميل التطبيقات والصور قبل فتح الواجهة
+	func preloadOnAppLaunch() {
+		guard !didTriggerInitialPreload else { return }
+		didTriggerInitialPreload = true
+		Task {
+			await refreshAllFromGitHub(includeSelfUpdate: true)
+		}
+	}
+
+	private func cacheFileURL(_ name: String) -> URL? {
+		FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent(name)
+	}
+
+	private func saveAppsToDiskCache(apps: [RoomStoreApp], today: [RoomStoreApp]) {
+		let appsSlice = Array(apps.prefix(1000))
+		let todaySlice = Array(today.prefix(15))
+		let appsURL = cacheFileURL(appsDiskCacheFileName)
+		let todayURL = cacheFileURL(todayDiskCacheFileName)
+		Task.detached(priority: .utility) {
+			if let appsURL, let data = try? JSONEncoder().encode(appsSlice) {
+				try? data.write(to: appsURL, options: .atomic)
+			}
+			if let todayURL, !todaySlice.isEmpty, let tData = try? JSONEncoder().encode(todaySlice) {
+				try? tData.write(to: todayURL, options: .atomic)
+			}
+		}
+	}
+
+	private func loadAppsFromDiskCacheImmediately() {
+		if let todayURL = cacheFileURL(todayDiskCacheFileName),
+		   let tData = try? Data(contentsOf: todayURL),
+		   let cachedToday = try? JSONDecoder().decode([RoomStoreApp].self, from: tData),
+		   !cachedToday.isEmpty {
+			self.todayFeatured = cachedToday
+			let urls = cachedToday.flatMap { [$0.iconURL, $0.bannerURL ?? ""] }
+			RoomImageCache.shared.prefetch(urls: urls)
+		}
+
+		if let appsURL = cacheFileURL(appsDiskCacheFileName),
+		   let data = try? Data(contentsOf: appsURL),
+		   let cachedApps = try? JSONDecoder().decode([RoomStoreApp].self, from: data),
+		   !cachedApps.isEmpty {
+			var appsBucket: [RoomStoreApp] = []
+			var gamesBucket: [RoomStoreApp] = []
+			var subBuckets: [String: [RoomStoreApp]] = [:]
+			var preferredToday: [RoomStoreApp] = []
+			var fallbackToday: [RoomStoreApp] = []
+
+			for app in cachedApps.prefix(1000) {
+				if app.category == "games" {
+					gamesBucket.append(app)
+				} else {
+					appsBucket.append(app)
+					subBuckets[app.subCategory, default: []].append(app)
+				}
+				if preferredToday.count < 10 && (app.subCategory == "social" || app.subCategory == "media") {
+					preferredToday.append(app)
+				} else if fallbackToday.count < 10 {
+					fallbackToday.append(app)
+				}
+			}
+
+			self.allApps = Array(cachedApps.prefix(1000))
+			self.appsList = appsBucket
+			self.gamesList = gamesBucket
+			self.appsBySubCategory = subBuckets
+			if self.todayFeatured.isEmpty {
+				self.todayFeatured = Array((preferredToday + fallbackToday).prefix(10))
+			}
+
+			let preloadURLs = (self.todayFeatured.prefix(10).flatMap { [$0.iconURL, $0.bannerURL ?? ""] })
+				+ self.appsList.prefix(25).map(\.iconURL)
+				+ self.gamesList.prefix(15).map(\.iconURL)
+			RoomImageCache.shared.prefetch(urls: preloadURLs)
+		}
 	}
 
 	// MARK: - استيراد الشهادة المحقونة من سيرفر dr-doom.co.uk تلقائياً عند أول تشغيل
@@ -2048,11 +2148,12 @@ class RoomStoreViewModel: ObservableObject {
 
 	func refreshAllFromGitHub(includeSelfUpdate: Bool = true) async {
 		registerDevicePushTokenIfPossible()
-		await fetchStoreConfigFromAdminPanel()
-		await fetchApps()
-		await fetchAppsFromAdminAPI()
-		await fetchTodayCardsFromAdminPanel()
-		await fetchAdminPanelNotifications()
+		async let t1: Void = fetchTodayCardsFromAdminPanel()
+		async let t2: Void = fetchApps()
+		async let t3: Void = fetchAppsFromAdminAPI()
+		async let t4: Void = fetchStoreConfigFromAdminPanel()
+		async let t5: Void = fetchAdminPanelNotifications()
+		_ = await (t1, t2, t3, t4, t5)
 		syncContinuousAppUpdateNotifications()
 		if includeSelfUpdate {
 			await checkForStoreSelfUpdate()
@@ -2094,7 +2195,9 @@ class RoomStoreViewModel: ObservableObject {
 			if !decoded.apps.isEmpty {
 				self.hasCustomTodayCardsFromPanel = true
 				self.todayFeatured = decoded.apps
-				RoomImageCache.shared.prefetch(urls: decoded.apps.map(\.iconURL))
+				let urls = decoded.apps.flatMap { [$0.iconURL, $0.bannerURL ?? ""] }
+				RoomImageCache.shared.prefetch(urls: urls)
+				self.saveAppsToDiskCache(apps: self.allApps, today: decoded.apps)
 			}
 		} catch {
 		}
@@ -2689,11 +2792,27 @@ class RoomStoreViewModel: ObservableObject {
 			|| ownedKeys.contains(app.safeBundleId.lowercased())
 	}
 
+	func hasUpdateForApp(_ app: RoomStoreApp) -> Bool {
+		guard isAppOwned(app) else { return false }
+		let installedVer = installedVersionsByKey[app.safeBundleId.lowercased()]
+			?? installedVersionsByKey[app.name.lowercased()]
+		guard let installedVer, !installedVer.isEmpty, !app.version.isEmpty else {
+			return false
+		}
+		return app.version.compare(installedVer, options: .numeric) == .orderedDescending
+	}
+
 	func markAsOwned(_ app: RoomStoreApp) {
 		ownedKeys.insert(app.id)
 		ownedKeys.insert(app.name.lowercased())
 		ownedKeys.insert(app.safeBundleId.lowercased())
 		UserDefaults.standard.set(Array(ownedKeys), forKey: ownedStorageKey)
+
+		if !app.version.isEmpty {
+			installedVersionsByKey[app.safeBundleId.lowercased()] = app.version
+			installedVersionsByKey[app.name.lowercased()] = app.version
+			UserDefaults.standard.set(installedVersionsByKey, forKey: installedVersionsStorageKey)
+		}
 	}
 
 	func syncOwnedFromSigned(_ signedApps: FetchedResults<Signed>) {
@@ -2719,14 +2838,7 @@ class RoomStoreViewModel: ObservableObject {
 		isFetchingApps = true
 		defer { isFetchingApps = false }
 
-		if allApps.isEmpty {
-			let starter = Self.featuredStarterApps
-			allApps = starter
-			appsList = starter
-			if !hasCustomTodayCardsFromPanel && todayFeatured.isEmpty {
-				todayFeatured = starter
-			}
-		}
+		// إذا كان الكاش فارغاً في أول فتح فقط، لا نعرض بطاقة وهمية في «اليوم» بل ننتظر البطاقات الحقيقية فوراً
 
 		isLoading = true
 		defer { isLoading = false }
@@ -2755,7 +2867,7 @@ class RoomStoreViewModel: ObservableObject {
 					var iconURLs: [String] = []
 					var seenIcons = Set<String>()
 
-					for app in repo.apps {
+					for app in repo.apps.prefix(1000) {
 						if !seenIDs.insert(app.id).inserted {
 							continue
 						}
@@ -2817,8 +2929,13 @@ class RoomStoreViewModel: ObservableObject {
 					self.appsBySubCategory = mergedSub
 					self.rotateAppsAndGamesOrder(stepCount: 4)
 
-					// تحميل مسبق لصور أول التطبيقات والألعاب بالخلفية
-					let preloadURLs = (self.todayFeatured.prefix(10) + self.appsList.prefix(25) + self.gamesList.prefix(15)).map(\.iconURL)
+					// حفظ الكاش المحلي (1000 تطبيق + بطاقات اليوم) للفتح الفوري في المرات القادمة
+					self.saveAppsToDiskCache(apps: self.allApps, today: self.todayFeatured)
+
+					// تحميل مسبق لصور أول التطبيقات والألعاب وبطاقات اليوم بالخلفية
+					let preloadURLs = self.todayFeatured.prefix(10).flatMap { [$0.iconURL, $0.bannerURL ?? ""] }
+						+ self.appsList.prefix(25).map(\.iconURL)
+						+ self.gamesList.prefix(15).map(\.iconURL)
 					RoomImageCache.shared.prefetch(urls: preloadURLs)
 
 					if !parsed.onboardingIconURLs.isEmpty {
@@ -3100,27 +3217,14 @@ class RoomStoreViewModel: ObservableObject {
 
 		Task {
 			let serverSuccess = await trySignViaExternalServer(app: app, ipaURLString: trimmed)
-			if serverSuccess { return }
-
-			// احتياطي تلقائي: التوقيع الصامت داخل التطبيق بدون فتح أي متصفح
-			guard let localCtx = ctx else {
-				self.errorMessage = "تعذر التوقيع من السيرفر حالياً."
+			if !serverSuccess {
+				if self.errorMessage == nil {
+					self.errorMessage = "تعذر التوقيع من السيرفر (dr-doom.co.uk). تأكد من وجود ملف /api/sign/ على السيرفر."
+				}
 				self.installStage = .idle
 				self.activeApp = nil
 				self.progressValue = 0.0
-				return
 			}
-
-			let options = OptionsManager.shared.options
-			guard cert != nil || options.signingOption != .default else {
-				self.errorMessage = "يرجى تفعيل رابط التوقيع على السيرفر أو إضافة شهادة في الإعدادات ← الشهادات."
-				self.installStage = .idle
-				self.activeApp = nil
-				self.progressValue = 0.0
-				return
-			}
-
-			self.beginExecution(for: app, certificate: cert, context: localCtx)
 		}
 	}
 
@@ -3131,6 +3235,7 @@ class RoomStoreViewModel: ObservableObject {
 			let plistUrl: String?
 			let plist_url: String?
 			let url: String?
+			let error: String?
 		}
 
 		guard let endpoint = URL(string: adminSignURL) else { return false }
@@ -3171,6 +3276,7 @@ class RoomStoreViewModel: ObservableObject {
 
 			guard let itmsURL = finalItmsURL else { return false }
 
+			self.lastItmsURL = itmsURL
 			self.progressValue = 1.0
 			self.installStage = .installing
 			self.markAsOwned(app)
@@ -3414,10 +3520,8 @@ class RoomStoreViewModel: ObservableObject {
 	}
 
 	func reopenNativeInstallPrompt() {
-		TabbarView.applyOptimalInstallDefaults()
-		if let server = activeServerInstaller {
-			silentWebEndpointURL = server.pageEndpoint
-			silentWebTriggerID = UUID()
+		if let itmsURL = lastItmsURL {
+			UIApplication.shared.open(itmsURL)
 		}
 	}
 
@@ -3643,6 +3747,14 @@ struct TodayVisualCard: View {
 									.frame(width: 8, height: 8)
 							}
 							.frame(width: 32, height: 32)
+						} else if viewModel.hasUpdateForApp(app) {
+							Text("تحديث")
+								.font(.subheadline.bold())
+								.padding(.horizontal, 20)
+								.padding(.vertical, 8)
+								.background(Color.accentColor)
+								.foregroundStyle(.white)
+								.clipShape(Capsule())
 						} else if viewModel.isAppOwned(app) {
 							Text("ممتلك")
 								.font(.subheadline.bold())
@@ -4637,7 +4749,7 @@ struct RoomAppDetailView: View {
 										} else if isThisAppQueued {
 											Text("في الطابور")
 										} else {
-											Text(viewModel.isAppOwned(app) ? "تحديث" : "تثبيت")
+											Text(viewModel.hasUpdateForApp(app) ? "تحديث" : "تثبيت")
 										}
 									}
 									.font(.subheadline.bold())
@@ -5338,6 +5450,14 @@ struct RoomAppActionBadge: View {
 						.frame(width: 8, height: 8)
 				}
 				.frame(width: 30, height: 30)
+			} else if viewModel.hasUpdateForApp(app) {
+				Text("تحديث")
+					.font(.subheadline.bold())
+					.padding(.horizontal, 18)
+					.padding(.vertical, 6)
+					.background(Color.accentColor)
+					.foregroundStyle(.white)
+					.clipShape(Capsule())
 			} else if viewModel.isAppOwned(app) {
 				Text("ممتلك")
 					.font(.subheadline.bold())
@@ -5347,7 +5467,7 @@ struct RoomAppActionBadge: View {
 					.foregroundStyle(lightStyle ? .white.opacity(0.9) : .gray)
 					.clipShape(Capsule())
 			} else {
-				Text("حصول")
+				Text("تثبيت")
 					.font(.subheadline.bold())
 					.padding(.horizontal, 18)
 					.padding(.vertical, 6)
