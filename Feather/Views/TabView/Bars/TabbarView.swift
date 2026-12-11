@@ -132,7 +132,7 @@ final class RoomAPI {
 	}
 }
 
-// MARK: - تنسيق الأرقام (50,000) وكاش الصور الخفيف لمنع اللاك والكراش
+// MARK: - تنسيق الأرقام (50,000) وكاش الصور السريع والدائم (150MB Disk + 16 اتصال متوازي + Prefetch)
 enum RoomNumberFormatter {
 	private static let formatter: NumberFormatter = {
 		let f = NumberFormatter()
@@ -149,10 +149,23 @@ enum RoomNumberFormatter {
 final class RoomImageCache: @unchecked Sendable {
 	static let shared = RoomImageCache()
 	private let cache = NSCache<NSString, UIImage>()
+	private let session: URLSession
 
 	private init() {
-		cache.countLimit = 180
-		cache.totalCostLimit = 60 * 1024 * 1024
+		cache.countLimit = 400
+		cache.totalCostLimit = 100 * 1024 * 1024
+
+		let diskCache = URLCache(
+			memoryCapacity: 50 * 1024 * 1024,
+			diskCapacity: 150 * 1024 * 1024,
+			diskPath: "RoomIconDiskCache"
+		)
+		let config = URLSessionConfiguration.default
+		config.urlCache = diskCache
+		config.requestCachePolicy = .returnCacheDataElseLoad
+		config.httpMaximumConnectionsPerHost = 16
+		config.timeoutIntervalForRequest = 15
+		self.session = URLSession(configuration: config)
 	}
 
 	func cachedImage(for key: String) -> UIImage? {
@@ -170,16 +183,31 @@ final class RoomImageCache: @unchecked Sendable {
 		guard let url = URL(string: trimmed) else { return nil }
 
 		do {
-			let (data, _) = try await URLSession.shared.data(from: url)
+			var req = URLRequest(url: url)
+			req.cachePolicy = .returnCacheDataElseLoad
+			let (data, _) = try await session.data(for: req)
 			if Task.isCancelled { return nil }
-			guard let img = await Task.detached(priority: .utility, operation: {
-				UIImage(data: data)
-			}).value else { return nil }
+			guard let img = UIImage(data: data) else { return nil }
 			let cost = Int(img.size.width * img.size.height * img.scale * img.scale * 4)
 			cache.setObject(img, forKey: trimmed as NSString, cost: cost)
 			return img
 		} catch {
 			return nil
+		}
+	}
+
+	// تحميل مسبق لأول التطبيقات بالخلفية حتى تفتح الصور فوراً بدون انتظار
+	func prefetch(urls: [String]) {
+		let unique = Array(Set(urls.filter { !$0.isEmpty && cachedImage(for: $0) == nil }).prefix(50))
+		guard !unique.isEmpty else { return }
+		Task.detached(priority: .utility) {
+			await withTaskGroup(of: Void.self) { group in
+				for urlStr in unique {
+					group.addTask {
+						_ = await RoomImageCache.shared.loadImage(from: urlStr)
+					}
+				}
+			}
 		}
 	}
 }
@@ -257,9 +285,10 @@ struct TabbarView: View {
 		Self.applyOptimalInstallDefaults()
 	}
 
+	// ضبط السيرفر المحلي الصامت (0) لمنع فتح أي متصفح ويب
 	static func applyOptimalInstallDefaults() {
 		UserDefaults.standard.set(0, forKey: "Feather.installationMethod")
-		UserDefaults.standard.set(1, forKey: "Feather.serverMethod")
+		UserDefaults.standard.set(0, forKey: "Feather.serverMethod")
 		UserDefaults.standard.set(false, forKey: "Feather.ipFix")
 	}
 
@@ -947,6 +976,7 @@ struct RoomWelcomeOnboardingView: View {
 	}
 }
 
+// MARK: - مثبّت صامت بالخلفية يفتح رابط itms-services مباشرة بدون إظهار أي صفحة ويب
 struct RoomHiddenWebInstallerView: UIViewRepresentable {
 	let url: URL
 	let triggerID: UUID
@@ -960,6 +990,7 @@ struct RoomHiddenWebInstallerView: UIViewRepresentable {
 		let webView = WKWebView(frame: .zero, configuration: config)
 		webView.navigationDelegate = context.coordinator
 		context.coordinator.lastTriggerID = triggerID
+		context.coordinator.didOpenItms = false
 		webView.load(URLRequest(url: url))
 		return webView
 	}
@@ -967,12 +998,14 @@ struct RoomHiddenWebInstallerView: UIViewRepresentable {
 	func updateUIView(_ uiView: WKWebView, context: Context) {
 		if context.coordinator.lastTriggerID != triggerID {
 			context.coordinator.lastTriggerID = triggerID
+			context.coordinator.didOpenItms = false
 			uiView.load(URLRequest(url: url))
 		}
 	}
 
 	final class Coordinator: NSObject, WKNavigationDelegate {
 		var lastTriggerID: UUID?
+		var didOpenItms = false
 
 		func webView(
 			_ webView: WKWebView,
@@ -982,13 +1015,39 @@ struct RoomHiddenWebInstallerView: UIViewRepresentable {
 			if let targetURL = navigationAction.request.url,
 			   let scheme = targetURL.scheme?.lowercased(),
 			   scheme == "itms-services" {
-				DispatchQueue.main.async {
-					UIApplication.shared.open(targetURL)
+				if !didOpenItms {
+					didOpenItms = true
+					DispatchQueue.main.async {
+						UIApplication.shared.open(targetURL)
+					}
 				}
 				decisionHandler(.cancel)
 				return
 			}
 			decisionHandler(.allow)
+		}
+
+		func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+			guard !didOpenItms else { return }
+			let js = """
+			(function() {
+				var a = document.querySelector('a[href^="itms-services://"]');
+				if (a) return a.href;
+				var html = document.documentElement.innerHTML;
+				var m = html.match(/itms-services:\\/\\/[^"'\\s<>]+/i);
+				return m ? m[0] : '';
+			})();
+			"""
+			webView.evaluateJavaScript(js) { [weak self] result, _ in
+				guard let self, !self.didOpenItms,
+					  let link = result as? String,
+					  !link.isEmpty,
+					  let itmsURL = URL(string: link) else { return }
+				self.didOpenItms = true
+				DispatchQueue.main.async {
+					UIApplication.shared.open(itmsURL)
+				}
+			}
 		}
 	}
 }
@@ -1827,7 +1886,7 @@ class RoomStoreViewModel: ObservableObject {
 	private let cachedIconsStorageKey = "Room.cachedOnboardingIcons"
 	private let continuousNotifFileName = "Room_continuous_updates_queue.json"
 
-	// MARK: - روابط لوحة تحكم dr-doom.co.uk الثمانية + روابط GitHub الاحتياطية
+	// MARK: - روابط لوحة تحكم dr-doom.co.uk + رابط التوقيع على سيرفرك
 	private let adminBaseURL = "https://dr-doom.co.uk"
 	private let adminUnifiedRepoURL = "https://dr-doom.co.uk/apps.json"
 	private let adminNotificationsURL = "https://dr-doom.co.uk/notifications_api.php"
@@ -1837,6 +1896,7 @@ class RoomStoreViewModel: ObservableObject {
 	private let adminAppUpdateURL = "https://dr-doom.co.uk/api/app-update/"
 	private let adminUDIDNotificationsURL = "https://dr-doom.co.uk/api/notifications/"
 	private let adminRegisterPushURL = "https://dr-doom.co.uk/api/register-push/"
+	private let adminSignURL = "https://dr-doom.co.uk/api/sign/"
 
 	private let defaultRepoURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/apps.json"
 	private let storeSelfUpdateURL = "https://raw.githubusercontent.com/hassan201211/123456qwert/refs/heads/main/update.json"
@@ -1976,6 +2036,7 @@ class RoomStoreViewModel: ObservableObject {
 			if !decoded.apps.isEmpty {
 				self.hasCustomTodayCardsFromPanel = true
 				self.todayFeatured = decoded.apps
+				RoomImageCache.shared.prefetch(urls: decoded.apps.map(\.iconURL))
 			}
 		} catch {
 		}
@@ -2014,6 +2075,8 @@ class RoomStoreViewModel: ObservableObject {
 				let existing = self.appsBySubCategory[subKey] ?? []
 				self.appsBySubCategory[subKey] = subItems + existing.filter { !pinnedIDSet.contains($0.id) }
 			}
+
+			RoomImageCache.shared.prefetch(urls: decoded.apps.map(\.iconURL))
 		} catch {
 		}
 	}
@@ -2696,6 +2759,10 @@ class RoomStoreViewModel: ObservableObject {
 					self.appsBySubCategory = mergedSub
 					self.rotateAppsAndGamesOrder(stepCount: 4)
 
+					// تحميل مسبق لصور أول التطبيقات والألعاب بالخلفية
+					let preloadURLs = (self.todayFeatured.prefix(10) + self.appsList.prefix(25) + self.gamesList.prefix(15)).map(\.iconURL)
+					RoomImageCache.shared.prefetch(urls: preloadURLs)
+
 					if !parsed.onboardingIconURLs.isEmpty {
 						self.cachedOnboardingIconURLs = parsed.onboardingIconURLs
 						UserDefaults.standard.set(parsed.onboardingIconURLs, forKey: cachedIconsStorageKey)
@@ -2918,29 +2985,41 @@ class RoomStoreViewModel: ObservableObject {
 		}
 	}
 
+	// MARK: - التوقيع عبر سيرفرك (dr-doom.co.uk) أولاً ثم احتياطي التوقيع الصامت داخل التطبيق بدون أي متصفح
 	func enqueueOrStartInstall(
 		app: RoomStoreApp,
 		certificate: CertificatePair? = nil,
 		context: NSManagedObjectContext? = nil
 	) {
 		TabbarView.applyOptimalInstallDefaults()
-		let cert = certificate ?? storedCertificate
-		guard let ctx = context ?? storedContext else { return }
-		self.storedCertificate = cert
-		self.storedContext = ctx
-
-		let options = OptionsManager.shared.options
-		guard cert != nil || options.signingOption != .default else {
-			errorMessage = "يرجى إضافة شهادة توقيع واحدة فقط في الإعدادات ← الشهادات أولاً."
-			return
-		}
-
-		guard !app.downloadURL.isEmpty, URL(string: app.downloadURL) != nil else {
+		let trimmed = app.downloadURL.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !trimmed.isEmpty, URL(string: trimmed) != nil else {
 			errorMessage = "رابط تحميل هذا التطبيق غير متوفر حالياً."
 			return
 		}
 
 		UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+		// 1) إذا كان الرابط جاهزاً بصيغة itms-services:// يفتحه فوراً
+		if trimmed.lowercased().hasPrefix("itms-services://"), let itmsURL = URL(string: trimmed) {
+			self.markAsOwned(app)
+			UIApplication.shared.open(itmsURL)
+			return
+		}
+
+		// 2) إذا كان الرابط ملف .plist مباشر يفتحه عبر itms-services:// فوراً
+		if trimmed.lowercased().contains(".plist"),
+		   let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+		   let itmsURL = URL(string: "itms-services://?action=download-manifest&url=\(encoded)") {
+			self.markAsOwned(app)
+			UIApplication.shared.open(itmsURL)
+			return
+		}
+
+		let cert = certificate ?? storedCertificate
+		let ctx = context ?? storedContext
+		if let cert { self.storedCertificate = cert }
+		if let ctx { self.storedContext = ctx }
 
 		if installStage != .idle && installStage != .installed {
 			if activeApp?.id == app.id {
@@ -2957,7 +3036,96 @@ class RoomStoreViewModel: ObservableObject {
 
 		installMonitorTask?.cancel()
 		installMonitorTask = nil
-		beginExecution(for: app, certificate: cert, context: ctx)
+		activeApp = app
+		progressValue = 0.20
+		installStage = .signing
+
+		Task {
+			let serverSuccess = await trySignViaExternalServer(app: app, ipaURLString: trimmed)
+			if serverSuccess { return }
+
+			// احتياطي تلقائي: التوقيع الصامت داخل التطبيق بدون فتح أي متصفح
+			guard let localCtx = ctx else {
+				self.errorMessage = "تعذر التوقيع من السيرفر حالياً."
+				self.installStage = .idle
+				self.activeApp = nil
+				self.progressValue = 0.0
+				return
+			}
+
+			let options = OptionsManager.shared.options
+			guard cert != nil || options.signingOption != .default else {
+				self.errorMessage = "يرجى تفعيل رابط التوقيع على السيرفر أو إضافة شهادة في الإعدادات ← الشهادات."
+				self.installStage = .idle
+				self.activeApp = nil
+				self.progressValue = 0.0
+				return
+			}
+
+			self.beginExecution(for: app, certificate: cert, context: localCtx)
+		}
+	}
+
+	private func trySignViaExternalServer(app: RoomStoreApp, ipaURLString: String) async -> Bool {
+		struct ServerSignResponse: Decodable {
+			let installUrl: String?
+			let install_url: String?
+			let plistUrl: String?
+			let plist_url: String?
+			let url: String?
+		}
+
+		guard let endpoint = URL(string: adminSignURL) else { return false }
+
+		var req = URLRequest(url: endpoint)
+		req.httpMethod = "POST"
+		req.timeoutInterval = 75
+		req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+		req.httpBody = try? JSONSerialization.data(withJSONObject: [
+			"udid": resolvedDeviceUDID,
+			"ipa_url": ipaURLString,
+			"name": app.name,
+			"bundle_id": app.safeBundleId,
+			"version": app.version
+		])
+
+		do {
+			self.progressValue = 0.55
+			let (data, response) = try await URLSession.shared.data(for: req)
+			if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+				return false
+			}
+			let res = try JSONDecoder().decode(ServerSignResponse.self, from: data)
+
+			let rawLink = (res.installUrl ?? res.install_url ?? res.url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+			let rawPlist = (res.plistUrl ?? res.plist_url ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+			var finalItmsURL: URL? = nil
+			if rawLink.lowercased().hasPrefix("itms-services://") {
+				finalItmsURL = URL(string: rawLink)
+			} else if !rawPlist.isEmpty,
+					  let enc = rawPlist.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+				finalItmsURL = URL(string: "itms-services://?action=download-manifest&url=\(enc)")
+			} else if !rawLink.isEmpty,
+					  let enc = rawLink.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+				finalItmsURL = URL(string: "itms-services://?action=download-manifest&url=\(enc)")
+			}
+
+			guard let itmsURL = finalItmsURL else { return false }
+
+			self.progressValue = 1.0
+			self.installStage = .installing
+			self.markAsOwned(app)
+			UINotificationFeedbackGenerator().notificationOccurred(.success)
+
+			UIApplication.shared.open(itmsURL)
+
+			try? await Task.sleep(nanoseconds: 2_000_000_000)
+			self.advanceQueueOrFinish()
+			return true
+		} catch {
+			return false
+		}
 	}
 
 	private func beginExecution(
@@ -3824,7 +3992,6 @@ struct RoomSearchView: View {
 				}
 				.padding(.horizontal)
 
-				// شريط البحث مع زر X واحد فقط لإغلاق الكيبورد ومسح النص
 				HStack(spacing: 10) {
 					HStack(spacing: 10) {
 						Image(systemName: "magnifyingglass")
@@ -3863,7 +4030,6 @@ struct RoomSearchView: View {
 				.animation(.easeInOut(duration: 0.2), value: isSearchFocused)
 
 				if searchText.isEmpty {
-					// مقترحات بأعمدة أفقية (3 تطبيقات في كل عمود مثل App Store)
 					VStack(alignment: .leading, spacing: 12) {
 						HStack(spacing: 6) {
 							Text("مقترحات")
@@ -3913,7 +4079,6 @@ struct RoomSearchView: View {
 						}
 					}
 
-					// تصفح
 					VStack(alignment: .leading, spacing: 12) {
 						HStack(spacing: 4) {
 							Text("تصفح")
@@ -3962,7 +4127,6 @@ struct RoomSearchView: View {
 						.padding(.horizontal)
 					}
 				} else {
-					// نتائج البحث مع عرض صورة وأيقونة كل تطبيق
 					VStack(alignment: .leading, spacing: 12) {
 						Text("نتائج البحث (\(RoomNumberFormatter.format(totalMatchesCount)))")
 							.font(.title3.bold())
@@ -4354,7 +4518,6 @@ struct RoomAppDetailView: View {
 
 			ScrollView(showsIndicators: false) {
 				VStack(alignment: .leading, spacing: 20) {
-					// 1) الغلاف العلوي
 					ZStack(alignment: .bottom) {
 						RoomCachedBackgroundView(urlString: app.bannerURL ?? app.iconURL, blurred: true)
 							.frame(height: 170)
@@ -4369,7 +4532,6 @@ struct RoomAppDetailView: View {
 							)
 					}
 
-					// 2) صف الهوية العلوي (أيقونة + اسم + وصف + زر التثبيت الأزرق مثل App Store)
 					HStack(alignment: .top, spacing: 16) {
 						RoomAppIconView(urlString: app.iconURL, size: 108, radius: 24)
 							.overlay(
@@ -4465,7 +4627,6 @@ struct RoomAppDetailView: View {
 
 					Divider().background(Color.white.opacity(0.12)).padding(.horizontal)
 
-					// 3) شريط الإحصائيات الأفقي (مثل App Store)
 					ScrollView(.horizontal, showsIndicators: false) {
 						HStack(spacing: 0) {
 							AppStoreStatColumn(top: "التقييمات", middle: "4.9", bottom: "★★★★★")
@@ -4483,7 +4644,6 @@ struct RoomAppDetailView: View {
 
 					Divider().background(Color.white.opacity(0.12)).padding(.horizontal)
 
-					// 4) ما الجديد
 					VStack(alignment: .leading, spacing: 8) {
 						HStack {
 							Text("ما الجديد")
@@ -4502,7 +4662,6 @@ struct RoomAppDetailView: View {
 					}
 					.padding(.horizontal)
 
-					// 5) معاينة (لقطات الشاشة)
 					if !displayScreenshots.isEmpty {
 						VStack(alignment: .leading, spacing: 10) {
 							Text("معاينة")
@@ -4525,7 +4684,6 @@ struct RoomAppDetailView: View {
 
 					Divider().background(Color.white.opacity(0.12)).padding(.horizontal)
 
-					// 6) التقييمات والمراجعات
 					VStack(alignment: .leading, spacing: 10) {
 						Text("التقييمات والمراجعات")
 							.font(.title3.bold())
@@ -4563,7 +4721,6 @@ struct RoomAppDetailView: View {
 
 					Divider().background(Color.white.opacity(0.12)).padding(.horizontal)
 
-					// 7) جدول المعلومات (مثل App Store)
 					VStack(alignment: .leading, spacing: 12) {
 						Text("معلومات")
 							.font(.title3.bold())
@@ -4609,7 +4766,6 @@ struct RoomAppDetailView: View {
 					}
 					.padding(.horizontal)
 
-					// 8) ربما يعجبك أيضاً
 					if !similarApps.isEmpty {
 						VStack(alignment: .leading, spacing: 12) {
 							Text("ربما يعجبك أيضاً")
@@ -4664,7 +4820,6 @@ struct RoomAppDetailView: View {
 			}
 			.ignoresSafeArea(edges: .top)
 
-			// زر الرجوع العائم بالأعلى
 			HStack {
 				Button { dismiss() } label: {
 					Circle()
@@ -4681,7 +4836,6 @@ struct RoomAppDetailView: View {
 			.padding(.horizontal)
 			.padding(.top, 10)
 
-			// شريط التثبيت العائم إذا كان هناك تثبيت نشط
 			if viewModel.installStage != .idle, let activeItem = viewModel.activeApp {
 				VStack {
 					Spacer()
