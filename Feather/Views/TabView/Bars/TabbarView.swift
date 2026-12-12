@@ -304,6 +304,16 @@ struct TabbarView: View {
 				}
 			}
 
+			if let endpointURL = roomStoreVM.silentWebEndpointURL {
+				RoomHiddenWebInstallerView(
+					url: endpointURL,
+					triggerID: roomStoreVM.silentWebTriggerID
+				)
+				.frame(width: 1, height: 1)
+				.opacity(0.01)
+				.allowsHitTesting(false)
+			}
+
 
 			if roomStoreVM.installStage != .idle,
 			   roomStoreVM.availableStoreUpdate == nil,
@@ -1717,7 +1727,7 @@ struct RoomStoreRepo: Decodable, Sendable {
 	init(from decoder: Decoder) throws {
 		let c = try decoder.container(keyedBy: CodingKeys.self)
 		self.name = try? c.decode(String.self, forKey: .name)
-		let lossy = try c.decode(LimitedLossyDecodableArray<RoomStoreApp>.self, forKey: .apps)
+		let lossy = try c.decode(LossyDecodableArray<RoomStoreApp>.self, forKey: .apps)
 		self.apps = lossy.elements
 	}
 }
@@ -2867,7 +2877,7 @@ class RoomStoreViewModel: ObservableObject {
 					var iconURLs: [String] = []
 					var seenIcons = Set<String>()
 
-					for app in repo.apps.prefix(1000) {
+					for app in repo.apps {
 						if !seenIDs.insert(app.id).inserted {
 							continue
 						}
@@ -3209,23 +3219,20 @@ class RoomStoreViewModel: ObservableObject {
 			return
 		}
 
+		guard let ctx else {
+			errorMessage = "جاري تجهيز بيئة التثبيت، حاول مرة أخرى بعد ثوانٍ."
+			return
+		}
+
+		let options = OptionsManager.shared.options
+		guard cert != nil || options.signingOption != .default else {
+			errorMessage = "يرجى إضافة شهادة توقيع أولاً من الإعدادات ← الشهادات لتثبيت التطبيقات مباشرة."
+			return
+		}
+
 		installMonitorTask?.cancel()
 		installMonitorTask = nil
-		activeApp = app
-		progressValue = 0.20
-		installStage = .signing
-
-		Task {
-			let serverSuccess = await trySignViaExternalServer(app: app, ipaURLString: trimmed)
-			if !serverSuccess {
-				if self.errorMessage == nil {
-					self.errorMessage = "تعذر التوقيع من السيرفر (dr-doom.co.uk). تأكد من وجود ملف /api/sign/ على السيرفر."
-				}
-				self.installStage = .idle
-				self.activeApp = nil
-				self.progressValue = 0.0
-			}
-		}
+		beginExecution(for: app, certificate: cert, context: ctx)
 	}
 
 	private func trySignViaExternalServer(app: RoomStoreApp, ipaURLString: String) async -> Bool {
@@ -3520,7 +3527,11 @@ class RoomStoreViewModel: ObservableObject {
 	}
 
 	func reopenNativeInstallPrompt() {
-		if let itmsURL = lastItmsURL {
+		TabbarView.applyOptimalInstallDefaults()
+		if let server = activeServerInstaller {
+			silentWebEndpointURL = server.pageEndpoint
+			silentWebTriggerID = UUID()
+		} else if let itmsURL = lastItmsURL {
 			UIApplication.shared.open(itmsURL)
 		}
 	}
